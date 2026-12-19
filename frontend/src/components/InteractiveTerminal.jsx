@@ -6,7 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const WS_URL = API_BASE_URL.replace(/^http/, "ws") + "/ws/run-code";
 
-// Runs the reviewed snippet over WS /ws/run-code. The backend streams merged
+// Runs a snippet over WS /ws/run-code. The backend streams merged
 // stdout/stderr, accepts stdin lines (so input() works), and ends with a
 // "[Process exited]" line. `runRequest` is a { id, code } snapshot so edits
 // made while a program runs don't change what's executing.
@@ -81,7 +81,7 @@ export default function InteractiveTerminal({ runRequest, onStateChange }) {
     };
   }, []);
 
-  // Start a run whenever a new review snapshot arrives.
+  // Start a run whenever a new run snapshot arrives (Run button or review).
   useEffect(() => {
     if (!runRequest) return undefined;
     const term = termRef.current;
@@ -116,8 +116,9 @@ export default function InteractiveTerminal({ runRequest, onStateChange }) {
     };
 
     ws.onerror = () => {
+      console.error("acqr runner connection failed");
       term.write(
-        `\r\n\x1b[31mCouldn't connect to the runner.\x1b[0m\r\n\x1b[2m${WS_URL}\x1b[0m\r\n`,
+        "\r\n\x1b[31mCouldn't connect to the runner. Check your connection and press Run again.\x1b[0m\r\n",
       );
       settle("error");
     };
