@@ -1,6 +1,7 @@
 import os
 import tempfile
 import subprocess
+import sys
 import json
 import ast
 import re
@@ -19,10 +20,18 @@ def run_pylint(code: str) -> str:
             tmp.flush()
             tmp_path = tmp.name
 
-        result = subprocess.run(
-            ["pylint", tmp_path, "--output-format=json", "--score=no"],
-            capture_output=True, text=True, check=False
-        )
+        try:
+            result = subprocess.run(
+                # sys.executable -m pylint: works even when the venv bin dir
+                # is not on PATH (uvicorn by absolute path / Docker /
+                # serverless). Timeout + OSError guard: if pylint is
+                # missing or hangs, return "" and the caller treats it as
+                # "no pylint issues" — heuristics still run.
+                [sys.executable, "-m", "pylint", tmp_path, "--output-format=json", "--score=no"],
+                capture_output=True, text=True, check=False, timeout=20,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return ""
         return result.stdout.replace(tmp_path, "<your_file>")
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -331,7 +340,6 @@ def detect_runtime_risks(code: str) -> List[Dict]:
                     }
                 ]
             }
-            print("[DEBUG] HEURISTIC FIX GENERATED:", fix)
             
             issues.append({
                 "line": line_num,
@@ -358,7 +366,6 @@ def detect_runtime_risks(code: str) -> List[Dict]:
                     }
                 ]
             }
-            print("[DEBUG] HEURISTIC FIX GENERATED:", fix)
             
             issues.append({
                 "line": line_num,
@@ -375,10 +382,142 @@ def detect_runtime_risks(code: str) -> List[Dict]:
     return issues
 
 
+def _mutable_default_issues(code: str, lines: List[str]) -> List[Dict]:
+    """Mutable-default issues whose fix is complete and runnable.
+
+    Changing ``basket=[]`` to ``basket=None`` alone breaks the function
+    (``None`` has no ``append``), so the suggested patch also inserts
+    ``if basket is None: basket = []`` as the first statement (after any
+    docstring), preserving the original container expression and indent.
+    Covers list/dict/set literals and ``list()``/``dict()``/``set()`` calls.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+
+    def is_mutable(node) -> bool:
+        if isinstance(node, (ast.List, ast.Dict, ast.Set)):
+            return True
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("list", "dict", "set")
+        )
+
+    issues = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        positional = list(node.args.posonlyargs) + list(node.args.args)
+        pairs = list(zip(positional[len(positional) - len(node.args.defaults):],
+                         node.args.defaults))
+        pairs += [(arg, default) for arg, default
+                  in zip(node.args.kwonlyargs, node.args.kw_defaults)
+                  if default is not None]
+        mutable = [(arg.arg, default) for arg, default in pairs
+                   if is_mutable(default)]
+        if not mutable or not node.body:
+            continue
+
+        def_indent = lines[node.lineno - 1][:node.col_offset]
+        first = node.body[0]
+        one_liner = first.lineno == node.lineno
+        if one_liner:
+            body_indent = def_indent + "    "
+        else:
+            prefix = lines[first.lineno - 1][:first.col_offset]
+            body_indent = prefix if prefix.strip() == "" else def_indent + "    "
+        unit = "\t" if body_indent.startswith("\t") else "    "
+        init_lines = []
+        for param, default in mutable:
+            initializer = ast.get_source_segment(code, default) or "[]"
+            init_lines.append(f"{body_indent}if {param} is None:")
+            init_lines.append(f"{body_indent}{unit}{param} = {initializer}")
+        init_block = "\n".join(init_lines)
+
+        changes = []
+        if one_liner:
+            # Expand `def f(x=[]): body` into header + init + body.
+            header = lines[node.lineno - 1][:first.col_offset].rstrip()
+            for param, default in sorted(mutable, key=lambda p: -p[1].col_offset):
+                segment = ast.get_source_segment(code, default)
+                if segment and segment in header:
+                    header = header.replace(segment, "None", 1)
+            body_text = lines[node.lineno - 1][first.col_offset:]
+            changes.append({
+                "line_start": node.lineno,
+                "line_end": node.lineno,
+                "replacement": f"{header}\n{init_block}\n{body_indent}{body_text}",
+            })
+        else:
+            # Signature: replace each mutable default with None, grouping
+            # defaults that share a line range into a single change.
+            by_range: Dict[tuple, list] = {}
+            for param, default in mutable:
+                by_range.setdefault((default.lineno, default.end_lineno),
+                                    []).append(default)
+            for (start, end), defaults in sorted(by_range.items()):
+                if start == end:
+                    text = lines[start - 1]
+                    for default in sorted(defaults, key=lambda d: -d.col_offset):
+                        text = (text[:default.col_offset] + "None"
+                                + text[default.end_col_offset:])
+                    replacement = text
+                else:
+                    replacement = (lines[start - 1][:defaults[0].col_offset]
+                                   + "None"
+                                   + lines[end - 1][defaults[-1].end_col_offset:])
+                changes.append({"line_start": start, "line_end": end,
+                                "replacement": replacement})
+            # Init block: after the docstring if there is one, else before
+            # the first statement (prepended to its first line).
+            is_docstring = (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            )
+            if is_docstring and len(node.body) > 1:
+                doc = "\n".join(lines[first.lineno - 1:first.end_lineno])
+                changes.append({
+                    "line_start": first.lineno,
+                    "line_end": first.end_lineno,
+                    "replacement": f"{doc}\n{init_block}",
+                })
+            else:
+                changes.append({
+                    "line_start": first.lineno,
+                    "line_end": first.lineno,
+                    "replacement": f"{init_block}\n{lines[first.lineno - 1]}",
+                })
+
+        names = ", ".join(f"`{param}`" for param, _ in mutable)
+        issues.append({
+            "line": node.lineno,
+            "type": "logical",
+            "message": "Mutable default argument",
+            "root_cause": "Default arguments evaluated once",
+            "severity": "medium",
+            "confidence": 0.95,
+            "source": ["heuristic"],
+            "fix": {"type": "patch", "changes": changes},
+            "explanation": (
+                f"A mutable default for {names} is created once and shared "
+                "across every function call, so changes leak between calls."
+            ),
+            "suggestion": (
+                "Use `None` as the default and create a fresh container "
+                "inside the function when the argument is `None`."
+            ),
+        })
+    return issues
+
+
 def detect_logical_and_lint_issues(code: str) -> List[Dict]:
     issues = []
     lines = code.splitlines()
-    
+    issues.extend(_mutable_default_issues(code, lines))
+
     # 1. Simple text-based heuristics
     for i, line in enumerate(lines):
         line_num = i + 1
@@ -403,25 +542,9 @@ def detect_logical_and_lint_issues(code: str) -> List[Dict]:
                     "suggestion": "Rename the variable to something else."
                 })
                 
-        # Mutable default argument
-        if trimmed.startswith("def ") and ("=[]" in trimmed.replace(" ", "")):
-            fix_line = line.replace("=[]", "=None").replace("= []", "= None")
-            issues.append({
-                "line": line_num,
-                "type": "logical",
-                "message": "Mutable default argument",
-                "root_cause": "Default arguments evaluated once",
-                "severity": "medium",
-                "confidence": 0.95,
-                "source": ["heuristic"],
-                "fix": {
-                    "type": "patch",
-                    "changes": [{"line_start": line_num, "line_end": line_num, "replacement": fix_line}]
-                },
-                "explanation": "Using a mutable default argument like `[]` causes the same list to be shared across function calls.",
-                "suggestion": "Replace `[]` with `None` and initialize it inside the function."
-            })
-            
+        # Mutable default argument: handled AST-based in
+        # _mutable_default_issues (fix must include in-function init).
+
         # Unsafe division
         if "/" in trimmed and not ("//" in trimmed or "/ 0" in trimmed or "/0" in trimmed):
             if "if " not in trimmed and "!= 0" not in trimmed:
@@ -642,7 +765,6 @@ def detect_syntax_errors(code: str) -> List[Dict]:
 _BLOCK_KW_RE  = re.compile(r'^(if|elif|else|for|while|def|class|with|try|except|finally)\b')
 _CONTROL_RE   = re.compile(r'^(if|elif|for|while|with)\b')
 _INVALID_OP   = re.compile(r'===|!==')
-_WALRUS_LIKE  = re.compile(r'===')
 
 def detect_structural_issues(code: str) -> List[Dict]:
     """
@@ -687,7 +809,6 @@ def detect_structural_issues(code: str) -> List[Dict]:
         # ── 2. Invalid JS-style operators ─────────────────────────────────────
         if _INVALID_OP.search(no_comment):
             op  = "===" if "===" in no_comment else "!=="
-            fix = no_comment.replace("===", "==").replace("!==", "!=")
             issues.append({
                 "line"       : line_num,
                 "type"       : "syntax",
@@ -762,7 +883,6 @@ def detect_structural_issues(code: str) -> List[Dict]:
 ALLOWED_MESSAGE_IDS = {"E0001", "E0401", "E0601", "E0602"}
 
 def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
-    print("\n[DEBUG] --- STARTING ANALYZE_CODE (3-layer pipeline) ---")
 
     # ═══════════════════════════════════════════════════════════════════════════
     # LAYER 1 — Syntax gate (ast.parse)
@@ -776,8 +896,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
     # regardless of whether ast.parse already failed.
     structural_issues = detect_structural_issues(code)
 
-    print("\n[DEBUG] SYNTAX (ast) ISSUES:", syntax_issues)
-    print("[DEBUG] STRUCTURAL ISSUES  :", structural_issues)
 
     # Merge structural into syntax list, deduped by (line, type)
     seen_keys: set[tuple] = {(s["line"], s["type"]) for s in syntax_issues}
@@ -786,11 +904,21 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         if key not in seen_keys:
             syntax_issues.append(s)
             seen_keys.add(key)
+        else:
+            # Same line/type as the ast issue: keep the ast entry, but adopt
+            # the structural fix/explanation when ast has none (e.g. `===`
+            # reads as generic "invalid syntax" to ast, while the structural
+            # scanner knows the exact repair).
+            existing = next(i for i in syntax_issues if (i["line"], i["type"]) == key)
+            if not existing.get("fix") and s.get("fix"):
+                existing["fix"] = s["fix"]
+                existing["message"] = s["message"]
+                existing["explanation"] = s["explanation"]
+                existing["suggestion"] = s["suggestion"]
 
     # If ANY syntax issue was found, skip pylint + heuristics + AI and return
     # immediately. A broken file can't be meaningfully linted.
     if syntax_issues:
-        print("[DEBUG] Syntax errors found — returning Layer 1 results immediately.")
         final = []
         for issue in syntax_issues:
             raw_msg   = issue.get("message", "")
@@ -804,8 +932,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
                 fix = validated
                 if repaired_sugg:
                     issue["suggestion"] = repaired_sugg
-
-            bpeid_rec = None
 
             err_item = {
                 "issue_key"        : issue_key,
@@ -822,17 +948,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
                 "confidence"       : issue.get("confidence"),
             }
 
-            if bpeid_rec:
-                err_item["mental_model"] = bpeid_rec.get("mental_model")
-                err_item["remediation"] = bpeid_rec.get("remediation")
-                if bpeid_rec.get("explanation"):
-                    explanation_data = bpeid_rec["explanation"]
-                    eli5 = explanation_data.get("eli5")
-                    if eli5:
-                        err_item["explanation"] = eli5
-                        err_item["short_explanation"] = eli5
-                    err_item["why_it_happened"] = explanation_data.get("why_it_happened")
-                    err_item["how_to_avoid"] = explanation_data.get("how_to_avoid")
 
             final.append(err_item)
         return {"errors": final}
@@ -845,8 +960,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         + detect_runtime_risks(code)
         + detect_logical_and_lint_issues(code)
     )
-    intent_issues = []
-    print("\n[DEBUG] HEURISTIC ISSUES:", heuristic_issues)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # LAYER 3 — Pylint (lint only — runs AFTER syntax passes)
@@ -873,7 +986,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
             "raw_err"  : err,
         })
 
-    print("\n[DEBUG] PYLINT ISSUES:", static_issues)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # AI Enhancement (optional, non-blocking)
@@ -898,7 +1010,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
                     "explanation": g_exp,
                     "suggestion" : g_sugg,
                 })
-    print(f"\n[DEBUG] MERGE INPUT — static:{len(static_issues)} heuristic:{len(heuristic_issues)} intent:{len(intent_issues)} ai:{len(ai_issues)}")
 
     # 5. Normalization and Deduplication
     merged_map = {}
@@ -930,21 +1041,7 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         else:
             merged_map[key] = h_issue
 
-    # PRIORITY 3: Intent
-    for i_issue in intent_issues:
-        key = get_key(i_issue)
-        if key in merged_map:
-            existing = merged_map[key]
-            if "intent" not in existing["source"]:
-                existing["source"].append("intent")
-            existing["fix"] = i_issue.get("fix") or existing.get("fix")
-            existing["explanation"] = i_issue.get("explanation") or existing.get("explanation")
-            existing["suggestion"] = i_issue.get("suggestion") or existing.get("suggestion")
-            existing["message"] = i_issue.get("message") or existing.get("message")
-        else:
-            merged_map[key] = i_issue
-
-    # PRIORITY 4: AI
+    # PRIORITY 3: AI
     for ai_issue in ai_issues:
         key = get_key(ai_issue)
         if key in merged_map:
@@ -968,8 +1065,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         else:
             merged_map[key] = ai_issue
 
-    print("\n[DEBUG] MERGED ISSUES (Map keys):")
-    print(list(merged_map.keys()))
 
     # 6. Final Output Formatting (Maintaining Frontend Compatibility)
     errors_list = []
@@ -995,12 +1090,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         full_explanation = issue.get("explanation") or ""
         short_expl = make_short_explanation(full_explanation, issue.get("type", ""), raw_msg)
 
-        # Retrieve linter message-id if it came from static pylint
-        raw_err = issue.get("raw_err", {})
-        message_id = raw_err.get("message-id") if raw_err else None
-        
-        bpeid_rec = None
-
         err_item = {
             "issue_key": issue_key,
             "line": issue.get("line"),
@@ -1016,45 +1105,12 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
             "confidence": adjusted_conf
         }
 
-        # Inject BPEID details
-        if bpeid_rec:
-            err_item["mental_model"] = bpeid_rec.get("mental_model")
-            err_item["remediation"] = bpeid_rec.get("remediation")
-            if bpeid_rec.get("explanation"):
-                explanation_data = bpeid_rec["explanation"]
-                eli5 = explanation_data.get("eli5")
-                if eli5:
-                    err_item["explanation"] = eli5
-                    err_item["short_explanation"] = eli5
-                err_item["why_it_happened"] = explanation_data.get("why_it_happened")
-                err_item["how_to_avoid"] = explanation_data.get("how_to_avoid")
 
         errors_list.append(err_item)
 
-    # 7. Safety Rule: if all sources empty and AI was unavailable
-    if not errors_list and not ai_insight:
-        errors_list.append({
-            "line": 0,
-            "type": "system",
-            "error": "Advanced analysis unavailable",
-            "short_explanation": "Deep analysis is temporarily unavailable.",
-            "explanation": "Static analysis found no issues. AI-based deep analysis is temporarily unavailable.",
-            "suggestion": "Try again later for deeper insights.",
-            "source": ["system"],
-            "fix": None,
-            "root_cause": None,
-            "severity": "low",
-            "confidence": None
-        })
-
-    # 8. Logging
-    print(f"[Analyze] Static issues: {len(static_issues)}")
-    print(f"[Analyze] AI issues: {len(ai_issues)}")
-    print(f"[Analyze] Merged issues: {len(errors_list)}")
-
+    # No issues found is a valid result: return an empty list rather than
+    # a placeholder "system" issue (the UI renders [] as "no blocking errors").
     final_response = {"errors": errors_list}
-    print("\n[DEBUG] FINAL RESPONSE:")
-    print(final_response)
 
     return final_response
 

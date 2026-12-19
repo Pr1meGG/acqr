@@ -1,6 +1,13 @@
-fastapi
-uvicorn
-pylint
-python-dotenv
-requests
-google-generativeai
+# Runtime deps, pinned to versions verified on Python 3.12.
+# websockets is required by uvicorn to serve the /ws/run-code route.
+fastapi==0.168.3
+uvicorn==0.58.0
+websockets==17.4
+pydantic==2.14.4
+pylint==4.2.0
+python-dotenv==1.2.4
+# Optional Gemini layer (services/ai_explainer.py). The app runs without
+# GEMINI_API_KEY; this package is only exercised when a key is set.
+# Note: google-generativeai is deprecated upstream in favour of
+# google-genai; migrating is tracked as future work in the README.
+google-generativeai==0.8.6

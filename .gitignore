@@ -1,21 +1,31 @@
-# General Env files
+# Env / secrets (examples are committed, real values never are)
 .env
-.env.local
 .env.*
-backend/.env
-frontend/.env
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
 
 # Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
 .venv/
 venv/
+.pytest_cache/
+.coverage
+htmlcov/
 
-# Node
+# Node / frontend build
 node_modules/
 dist/
+.vite/
 
-# OS
+# Runtime artifacts written by the backend
+feedback_store.json
+test_results.log
+*.log
+
+# OS / editor
 .DS_Store
+.idea/
+.vscode/

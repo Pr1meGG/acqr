@@ -1,0 +1,11 @@
+# Backend only. Run the frontend with `npm run dev` in frontend/
+# (it defaults to http://localhost:8000, which this publishes).
+services:
+  backend:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Optional: leave unset to run without the Gemini layer.
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    restart: unless-stopped

@@ -1,57 +1,21 @@
+"""Run user code in a subprocess for the interactive terminal.
+
+This is NOT a hardened sandbox: code runs as the server user with no
+CPU/memory/network limits. The WebSocket runner (local/Docker) allows
+60 seconds and interactive input(); the HTTP runner used by the
+serverless demo caps runs at 8 seconds with no stdin. Neither is real
+isolation (container/VM per run, no network, quotas) — the HTTP caps
+only bound how long a single public request can burn.
+"""
+
+import asyncio
+import os
 import subprocess
 import sys
 import tempfile
-import os
 
-def run_python_code(code: str):
-    """
-    Executes Python code safely in a subprocess and captures output.
-    Note: In a production environment, this should be sandboxed.
-    """
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".py", mode="w", encoding="utf-8") as tmp:
-            tmp.write(code)
-            tmp_path = tmp.name
-        
-        # Run the code using the same python interpreter
-        result = subprocess.run(
-            [sys.executable, tmp_path],
-            capture_output=True,
-            text=True,
-            timeout=5  # 5 second timeout to prevent infinite loops
-        )
-        
-        # Sanitize error output to be clean and educational
-        stderr = result.stderr
-        if stderr and "/tmp/tmp" in stderr:
-            # Try to extract just the final error message (last line that is not empty)
-            lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-            if lines:
-                # The last line of a Python traceback is usually the exception itself
-                cleaned_error = lines[-1]
-                stderr = cleaned_error
-            
-        return {
-            "output": result.stdout,
-            "error": stderr
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "output": "",
-            "error": "TimeoutError: Execution exceeded 5s limit."
-        }
-    except Exception as e:
-        return {
-            "output": "",
-            "error": f"SystemError: {str(e)}"
-        }
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-
-import asyncio
 from fastapi import WebSocket, WebSocketDisconnect
+
 
 async def run_python_interactive(code: str, websocket: WebSocket):
     tmp_path = None
@@ -121,3 +85,67 @@ async def run_python_interactive(code: str, websocket: WebSocket):
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
 
+
+
+# --- HTTP execution (serverless / deployed mode) ---------------------------
+# Same subprocess idea as the WebSocket runner, but one request/response:
+# no stdin, so input() hits EOF immediately instead of hanging. Limits
+# are tighter because this path is exposed on the public demo.
+
+HTTP_RUN_TIMEOUT_SECONDS = 8
+HTTP_RUN_MAX_CODE_CHARS = 20_000
+HTTP_RUN_MAX_OUTPUT_CHARS = 20_000
+
+
+def _truncate(text: str) -> str:
+    if len(text) <= HTTP_RUN_MAX_OUTPUT_CHARS:
+        return text
+    return text[:HTTP_RUN_MAX_OUTPUT_CHARS] + "\n[output truncated]"
+
+
+def run_python_http(code: str) -> dict:
+    """Run code once and return captured output as a JSON-able dict."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False, suffix=".py", mode="w", encoding="utf-8"
+        ) as tmp:
+            tmp.write(code)
+            tmp_path = tmp.name
+
+        try:
+            result = subprocess.run(
+                [sys.executable, "-u", tmp_path],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=HTTP_RUN_TIMEOUT_SECONDS,
+                cwd=tempfile.gettempdir(),
+            )
+            stdout, stderr = result.stdout, result.stderr
+            exit_code, timed_out = result.returncode, False
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            exit_code, timed_out = None, True
+
+        note = None
+        if timed_out:
+            note = f"Execution stopped after {HTTP_RUN_TIMEOUT_SECONDS} seconds."
+        elif "EOFError" in stderr:
+            note = (
+                "This program asked for input with input(), which the "
+                "deployed demo cannot provide. Run acqr locally (or via "
+                "Docker) for the interactive terminal."
+            )
+
+        return {
+            "stdout": _truncate(stdout.replace(tmp_path, "<your_file>")),
+            "stderr": _truncate(stderr.replace(tmp_path, "<your_file>")),
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "note": note,
+        }
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)

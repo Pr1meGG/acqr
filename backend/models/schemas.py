@@ -1,15 +1,10 @@
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
+
+# Snippets are a few lines of learner Python; 20k chars is generous and
+# keeps a single public request from feeding the analyzer/executor a
+# novel. Oversized payloads get a 422.
+MAX_CODE_CHARS = 20_000
+
 
 class CodeRequest(BaseModel):
-    code: str
-
-
-class AIExplainRequest(BaseModel):
-    code: str
-    error: Optional[str] = None
-    message: Optional[str] = None
-
-class FeedbackRequest(BaseModel):
-    issue_key: str
-    was_correct: bool
+    code: str = Field(max_length=MAX_CODE_CHARS)
