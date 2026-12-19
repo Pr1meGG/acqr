@@ -41,10 +41,9 @@ serves it on port 8000 and the frontend talks to that instead.
 
 Analysis is deterministic first, AI second:
 
-1. **Syntax gate** — `ast.parse` plus a regex structural scanner (missing
-   colons, unclosed brackets, `===`, `=` vs `==` in conditions). If the code
-   does not parse, these results return immediately; linting broken code
-   would only add noise.
+1. **Syntax gate** — if `ast.parse` fails, a structural scanner looks for
+   additional problems such as missing colons or unclosed brackets.
+   Syntax errors return immediately, before linting or AI review.
 2. **Heuristics** — line/AST checks for common beginner mistakes: division
    by zero, `while True` with no exit, mutable default arguments, shadowing
    built-ins, unused variables, `x = items.append(...)`, unsafe division,
@@ -52,11 +51,14 @@ Analysis is deterministic first, AI second:
 3. **Pylint** — run as a subprocess, filtered to a small set of error ids
    (syntax, import, undefined/used-before-assignment). Everything else
    pylint reports is dropped on purpose; beginners do not need style nits.
-4. **Gemini (optional)** — if `GEMINI_API_KEY` is set, Gemini reviews the
-   same code and its issues merge into the deterministic ones by
-   `(line, type)`. It can improve wording, but it never overwrites a
-   deterministic fix. Without a key this layer is skipped and everything
-   else works the same. Responses are cached in memory for 5 minutes.
+   If Pylint fails or returns an unreadable report, Python's symbol table
+   and AST still catch undefined names. This fallback skips ambiguous cases
+   such as wildcard imports and dynamic namespace updates. It can miss a
+   reference if an unrelated scope binds the same name.
+4. **Gemini (optional)** — without `GEMINI_API_KEY`, analysis uses local
+   checks only. The Gemini generation request has a five-second timeout.
+   SDK errors and invalid responses leave the local findings intact.
+   The in-memory cache holds up to 128 validated reviews for five minutes.
 
 Every suggested fix is re-parsed with `ast` before it is offered, so a fix
 that would break previously-valid code is discarded instead of shown.
@@ -158,6 +160,7 @@ backend/
   models/schemas.py       request models
   services/
     analyzer.py           AST → heuristics → pylint → optional Gemini merge
+    offline.py            undefined-name checks when Pylint is unavailable
     ai_explainer.py       Gemini call + in-memory cache (optional layer)
     executor.py           subprocess runners (HTTP one-shot + WS terminal)
     feedback_engine.py    confidence adjustment from recorded feedback

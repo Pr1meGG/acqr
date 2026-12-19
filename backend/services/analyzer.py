@@ -8,6 +8,7 @@ import re
 from typing import List, Dict, Any
 from services.ai_explainer import generate_llm_insights
 from services.feedback_engine import adjust_confidence
+from services.offline import detect_undefined_names
 
 # ---------------------------------------------------------------------------
 # Pylint runner
@@ -32,6 +33,9 @@ def run_pylint(code: str) -> str:
             )
         except (subprocess.TimeoutExpired, OSError):
             return ""
+        # Fatal and usage errors mean the report is unreliable.
+        if result.returncode < 0 or result.returncode & 33:
+            return ""
         return result.stdout.replace(tmp_path, "<your_file>")
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -54,27 +58,24 @@ def get_fallback_insight(code: str, error_detail: Dict[str, Any]) -> Dict[str, A
     trimmed_line = line_content.strip()
 
     explanation = f"Python found an issue: {msg}"
-    fix_replacement = line_content
+    fix = None
     suggestion = "Check the syntax on this line for typos."
-    use_structured = False
 
-    if "undefined-variable" in symbol or "nameerror" in msg:
-        var_match = re.search(r"'([^']+)'", msg)
-        var_name = var_match.group(1) if var_match else "variable"
-        explanation = f"The variable '{var_name}' is used but hasn't been defined yet."
-        fix_replacement = f"{var_name} = ...\n{line_content}"
-        suggestion = f"Initialize '{var_name}' with a value before using it."
+    if symbol in {"undefined-variable", "used-before-assignment"} or "nameerror" in msg:
+        match = re.search(r"'([^']+)'", error_detail.get("message", ""))
+        name = match.group(1) if match else "variable"
+        explanation = f"Python cannot find a value for '{name}' at this point."
+        suggestion = f"Check the spelling of '{name}' or define it before this line."
+        if symbol == "used-before-assignment":
+            suggestion = f"Assign '{name}' on every path before reading it."
+    elif symbol == "import-error":
+        explanation = "Python could not find the module in the analysis environment."
+        suggestion = "Check the module name and whether it is installed in your environment."
     elif "syntax-error" in symbol or "syntaxerror" in msg:
         if any(kw in trimmed_line for kw in ["if", "for", "while", "def"]) and not trimmed_line.endswith(":"):
             explanation = "Missing colon ':' at the end of the block header."
-            fix_replacement = line_content.rstrip() + ":"
+            fix = make_structured_fix(line_num, line_content.rstrip() + ":")
             suggestion = "Add ':' at the end of this line to open the block."
-            use_structured = True
-
-    fix = make_structured_fix(line_num, fix_replacement) if use_structured else {
-        "type": "patch",
-        "changes": [{"line_start": line_num, "line_end": line_num, "replacement": fix_replacement}]
-    }
 
     return {"explanation": explanation, "fix": fix, "suggestion": suggestion}
 
@@ -100,7 +101,7 @@ def make_structured_fix(line_num: int, new_code: str) -> Dict[str, Any]:
     }
 
 
-def filter_suggestion(sugg: str) -> str:
+def filter_suggestion(sugg: str | None) -> str:
     if not sugg: return ""
     lower = sugg.lower()
     bad_phrases = ["use linter", "use ide", "flake8", "pylint", "linter plugin", "check syntax", "review code"]
@@ -125,11 +126,11 @@ def make_short_explanation(explanation: str, issue_type: str, message: str) -> s
     if "missing colon" in exp_lower or "expected ':'" in exp_lower or "missing colon" in msg_lower:
         return "Add ':' at the end of the block header."
     # Division by zero
-    if "zero" in msg_lower or "zerodivision" in exp_lower:
+    if "division by zero" in msg_lower:
         return "Dividing by zero will crash the program."
     # Infinite loop
     if "infinite loop" in msg_lower or "infinite" in exp_lower:
-        return "Loop runs forever with no exit condition."
+        return "This loop has no obvious exit."
     # Mutable default
     if "mutable default" in msg_lower:
         return "Default list is shared across all function calls."
@@ -320,64 +321,76 @@ def detect_unterminated_strings(code: str) -> List[Dict]:
     return issues
 
 
+def _loop_has_exit(loop: ast.While) -> bool:
+    pending: list[tuple[ast.AST, bool]] = [(stmt, False) for stmt in loop.body]
+    while pending:
+        node, nested = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+            branch = node.body if node.test.value else node.orelse
+            pending.extend((stmt, nested) for stmt in branch)
+            continue
+        if isinstance(node, (ast.Return, ast.Raise)):
+            return True
+        if isinstance(node, ast.Break) and not nested:
+            return True
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            pending.extend((stmt, True) for stmt in node.body)
+            pending.extend((stmt, nested) for stmt in node.orelse)
+        else:
+            pending.extend((child, nested) for child in ast.iter_child_nodes(node))
+    return False
+
+
 def detect_runtime_risks(code: str) -> List[Dict]:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+
     issues = []
-    lines = code.splitlines()
-    for i, line in enumerate(lines):
-        line_num = i + 1
-        trimmed = line.strip()
-        indent_str = line[:len(line) - len(trimmed)]
-        
-        # 1. Division by zero
-        if "/ 0" in trimmed or "/0" in trimmed:
-            fix = {
-                "type": "patch",
-                "changes": [
-                    {
-                        "line_start": line_num,
-                        "line_end": line_num,
-                        "replacement": line.replace("/ 0", "/ 1").replace("/0", "/1") + "  # FIXME: avoided hardcoded zero division"
-                    }
-                ]
-            }
-            
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.BinOp, ast.AugAssign)) and isinstance(
+            node.op, (ast.Div, ast.FloorDiv, ast.Mod)
+        ):
+            divisor = node.right if isinstance(node, ast.BinOp) else node.value
+            while isinstance(divisor, ast.UnaryOp) and isinstance(divisor.op, (ast.USub, ast.UAdd)):
+                divisor = divisor.operand
+            if not isinstance(divisor, ast.Constant) or divisor.value != 0:
+                continue
+            if isinstance(node.op, ast.Mod) and (
+                isinstance(node, ast.AugAssign)
+                or not isinstance(node.left, ast.Constant)
+                or not isinstance(node.left.value, (int, float))
+            ):
+                # Percent also formats strings.
+                continue
             issues.append({
-                "line": line_num,
+                "line": node.lineno,
                 "type": "runtime",
                 "message": "Division by zero",
                 "root_cause": "Hardcoded division by zero",
                 "severity": "high",
-                "confidence": 0.8,
+                "confidence": 0.95,
                 "source": ["heuristic"],
-                "fix": fix,
-                "explanation": "Attempting to divide by zero will cause a ZeroDivisionError.",
-                "suggestion": "Check the denominator to ensure it is not zero."
+                "fix": None,
+                "explanation": "A zero divisor raises ZeroDivisionError in numeric division or modulo.",
+                "suggestion": "Check the divisor and decide how to handle zero before calculating.",
             })
-            
-        # 2. Infinite loops
-        if "while True:" in trimmed or "while True" in trimmed:
-            fix = {
-                "type": "patch",
-                "changes": [
-                    {
-                        "line_start": line_num,
-                        "line_end": line_num,
-                        "replacement": f"{line}\n{indent_str}    # TODO: add exit condition\n{indent_str}    break"
-                    }
-                ]
-            }
-            
+        elif (isinstance(node, ast.While) and isinstance(node.test, ast.Constant)
+              and node.test.value is True and not _loop_has_exit(node)):
             issues.append({
-                "line": line_num,
+                "line": node.lineno,
                 "type": "runtime",
                 "message": "Possible infinite loop",
-                "root_cause": "Unconditional loop detected",
+                "root_cause": "Unconditional loop with no visible exit",
                 "severity": "medium",
                 "confidence": 0.5,
                 "source": ["heuristic"],
-                "fix": fix,
-                "explanation": "A 'while True' loop was found. Ensure there is a 'break' condition.",
-                "suggestion": "Add a break statement to prevent the loop from running forever."
+                "fix": None,
+                "explanation": "This loop repeats without a visible break, return or raise.",
+                "suggestion": "If the loop should stop, add a condition for when to exit.",
             })
     return issues
 
@@ -545,22 +558,6 @@ def detect_logical_and_lint_issues(code: str) -> List[Dict]:
         # Mutable default argument: handled AST-based in
         # _mutable_default_issues (fix must include in-function init).
 
-        # Unsafe division
-        if "/" in trimmed and not ("//" in trimmed or "/ 0" in trimmed or "/0" in trimmed):
-            if "if " not in trimmed and "!= 0" not in trimmed:
-                issues.append({
-                    "line": line_num,
-                    "type": "runtime",
-                    "message": "Unsafe division",
-                    "root_cause": "Division without zero check",
-                    "severity": "medium",
-                    "confidence": 0.6,
-                    "source": ["heuristic"],
-                    "fix": None,
-                    "explanation": "Dividing by a variable without checking if it is zero can cause a ZeroDivisionError.",
-                    "suggestion": "Check if denominator is zero before division."
-                })
-                
         # List append returns None
         if re.search(r"\w+\s*=\s*\w+\.append\(", trimmed):
             issues.append({
@@ -602,6 +599,20 @@ def detect_logical_and_lint_issues(code: str) -> List[Dict]:
         used_vars = set()
         
         for node in ast.walk(tree):
+            if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+                    and isinstance(node.right, ast.Name) and "if " not in lines[node.lineno - 1]):
+                issues.append({
+                    "line": node.lineno,
+                    "type": "runtime",
+                    "message": "Unsafe division",
+                    "root_cause": "Potential zero divisor",
+                    "severity": "medium",
+                    "confidence": 0.6,
+                    "source": ["heuristic"],
+                    "fix": None,
+                    "explanation": f"If '{node.right.id}' is zero, division raises ZeroDivisionError.",
+                    "suggestion": f"Check whether '{node.right.id}' can be zero before dividing.",
+                })
             if isinstance(node, ast.Name):
                 if isinstance(node.ctx, ast.Store):
                     assigned_vars[node.id] = node.lineno
@@ -668,7 +679,7 @@ def _find_and_fix_unclosed_brackets(lines: list, error_line: int) -> tuple | Non
                 return i + 1, repaired
     return None
 
-def _syntax_fix(line_num: int, msg: str, line_content: str, lines: list = None) -> Dict | None:
+def _syntax_fix(line_num: int, msg: str, line_content: str, lines: list | None = None) -> Dict | None:
     """Return a structured fix for the most common syntax errors, or None."""
     trimmed = line_content.strip()
     msg_lower = msg.lower()
@@ -889,13 +900,9 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
     # ═══════════════════════════════════════════════════════════════════════════
     syntax_issues = detect_syntax_errors(code)
 
-    # Also run the regex-based structural scanner — it can find:
-    #   • missing colons on control-flow lines
-    #   • unclosed brackets
-    #   • JS-style operators
-    # regardless of whether ast.parse already failed.
-    structural_issues = detect_structural_issues(code)
-
+    # Regex can suggest extra repairs on broken code, but cannot overrule
+    # a valid AST (inline suites and operator-like text in strings are legal).
+    structural_issues = detect_structural_issues(code) if syntax_issues else []
 
     # Merge structural into syntax list, deduped by (line, type)
     seen_keys: set[tuple] = {(s["line"], s["type"]) for s in syntax_issues}
@@ -964,11 +971,19 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
     # ═══════════════════════════════════════════════════════════════════════════
     # LAYER 3 — Pylint (lint only — runs AFTER syntax passes)
     # ═══════════════════════════════════════════════════════════════════════════
-    pylint_output = run_pylint(code)
     static_issues: List[Dict] = []
     try:
-        parsed = json.loads(pylint_output)
-    except Exception:
+        parsed = json.loads(run_pylint(code))
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        parsed = None
+
+    if not isinstance(parsed, list) or not all(
+        isinstance(err, dict) and isinstance(err.get("message-id"), str)
+        and isinstance(err.get("message"), str) and isinstance(err.get("symbol"), str)
+        and isinstance(err.get("line"), int)
+        for err in parsed
+    ):
+        static_issues = detect_undefined_names(code)
         parsed = []
 
     for err in parsed:
@@ -1015,15 +1030,16 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
     merged_map = {}
     
     def get_key(issue):
-        return (issue.get("line"), issue.get("type"))
+        key = (issue.get("line"), issue.get("type"))
+        if issue.get("raw_err", {}).get("message-id") in {"E0601", "E0602"}:
+            return (*key, issue["message"])
+        return key
 
     # PRIORITY 1: Static
     for s_issue in static_issues:
         key = get_key(s_issue)
-        fallback = get_fallback_insight(code, s_issue["raw_err"])
-        s_issue["explanation"] = fallback.get("explanation")
-        s_issue["fix"] = fallback.get("fix")
-        s_issue["suggestion"] = fallback.get("suggestion")
+        if not s_issue.get("explanation"):
+            s_issue.update(get_fallback_insight(code, s_issue["raw_err"]))
         merged_map[key] = s_issue
 
     # PRIORITY 2: Heuristics
@@ -1031,6 +1047,9 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         key = get_key(h_issue)
         if key in merged_map:
             existing = merged_map[key]
+            # A possible risk must not obscure a definite failure on the same line.
+            if existing["severity"] == "high" and h_issue.get("severity") != "high":
+                continue
             if "heuristic" not in existing["source"]:
                 existing["source"].append("heuristic")
             # Heuristic explanations/fixes supersede generic fallback
@@ -1042,8 +1061,14 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
             merged_map[key] = h_issue
 
     # PRIORITY 3: AI
+    named_lines = {key[0] for key in merged_map if len(key) == 3}
     for ai_issue in ai_issues:
         key = get_key(ai_issue)
+        # A generic AI lint item must not duplicate or replace named diagnostics.
+        if merged_map.get(key, {}).get("severity") == "high":
+            continue
+        if ai_issue["type"] == "lint" and ai_issue["line"] in named_lines:
+            continue
         if key in merged_map:
             existing = merged_map[key]
             if "ai" not in existing["source"]:
