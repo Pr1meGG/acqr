@@ -4,16 +4,20 @@
 
 ### A quiet tutor for Python.
 
-Paste a few lines, press **Review**. acqr points at one issue at a time — the
-line, what is wrong in plain words, and a fix you can apply or ignore. It does
-not write the program for you.
+Paste a few lines, press **Review my code**. acqr lists what it finds,
+severity first — the line, what is wrong in plain words, and a fix you can
+apply or ignore. It does not write the program for you. A separate **Run**
+button executes the snippet in the built-in terminal without a review.
 
-**[Live demo](https://acqr-kappa.vercel.app)**
+**[Frontend demo](https://acqr-kappa.vercel.app)** — this shows the UI, but
+no backend is deployed behind it yet, so Review and Run will not work for
+visitors there. To use the tutor, run the backend locally (below) or deploy
+it and build the frontend with `VITE_API_URL` pointing at it.
 
 [![CI](https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml/badge.svg)](https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-<img src="docs/hero.gif" alt="acqr workspace: Monaco editor, lesson pane, and terminal" width="760" />
+<img src="docs/hero.gif" alt="acqr workspace: Monaco editor, tutor pane, and terminal" width="760" />
 
 </div>
 
@@ -51,8 +55,17 @@ that would break previously-valid code is discarded instead of shown.
 
 The UI lists every issue, sorted by severity then line, with a severity
 tally and line chips that highlight and reveal the problem line in the
-editor. Selecting an issue shows its lesson card and a diff preview of the
-suggested fix; applying a fix is a normal editor edit, so Ctrl+Z undoes it.
+editor. Selecting an issue shows its tutor card and a diff preview of the
+suggested fix; applying a fix is a normal editor edit, so Ctrl+Z undoes it,
+and applying is blocked if the code changed since the review. Three broken
+example chips (missing colon, mutable default, `append()` returning `None`)
+load snippets that trip real checks. Review also runs the code in the
+terminal once the review succeeds; the standalone **Run** button runs it
+without reviewing. Ctrl+Enter (⌘+Enter on macOS) triggers a review from
+anywhere, including inside the editor. On load the frontend pings the
+backend health route once and the status bar shows whether the tutor
+service is reachable. On small screens the workspace becomes Code / Tutor /
+Output tabs with the Run and Review actions pinned at the bottom.
 
 ## API
 
@@ -129,8 +142,8 @@ backend/
     feedback_engine.py    confidence adjustment from recorded feedback
   tests/                  pytest suite + 100-snippet fixture corpus
 frontend/
-  src/App.jsx             editor + lesson pane layout
-  src/components/         IssueCard, InteractiveTerminal (xterm), ...
+  src/App.jsx             editor + tutor pane layout, review/run wiring
+  src/components/         IssueCard, InteractiveTerminal (xterm, lazy-loaded)
 docs/hero.gif             README demo recording
 Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 ```
@@ -142,7 +155,11 @@ Dockerfile, docker-compose.yml, .github/workflows/ci.yml
   memory, filesystem, or network limits. Fine for running your own
   snippets locally; do not expose it to untrusted traffic as-is.
 - **CORS is wide open** (`allow_origins=["*"]`) and there is **no auth**.
-  That matches a public demo with no accounts or cookies, nothing more.
+  That matches a local/demo setup with no accounts or cookies, nothing more.
+- **No hosted backend.** The Vercel deployment is the static frontend only
+  and `VITE_API_URL` is not set there, so it falls back to
+  `http://localhost:8000` in the visitor's browser. Review and Run need a
+  backend you run or deploy yourself.
 - **Heuristics can be wrong.** They are regex/AST pattern checks, e.g.
   any division by a variable is flagged as "unsafe division" even when
   you already checked it elsewhere. Treat them as hints.
