@@ -815,9 +815,8 @@ button:disabled {
 .issue-row-title {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
   font-size: 13.5px;
   font-weight: 500;
   color: var(--muted);
@@ -859,7 +858,7 @@ button:disabled {
 .line-chip {
   flex-shrink: 0;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 1px solid var(--border-strong);
   border-radius: 5px;
   background: var(--surface);
