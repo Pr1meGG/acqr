@@ -3,13 +3,16 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
-const WS_URL = API_BASE_URL.replace(/^http/, "ws") + "/ws/run-code";
+import { API_BASE_URL, USE_HTTP_RUN, WS_URL } from "../lib/api";
 
-// Runs a snippet over WS /ws/run-code. The backend streams merged
-// stdout/stderr, accepts stdin lines (so input() works), and ends with a
-// "[Process exited]" line. `runRequest` is a { id, code } snapshot so edits
-// made while a program runs don't change what's executing.
+// Runs a snippet and shows output in the terminal drawer. Two modes:
+// - WebSocket (local/Docker or VITE_API_URL backend): streams merged
+//   stdout/stderr, accepts stdin lines (so input() works), ends with a
+//   "[Process exited]" line.
+// - HTTP (deployed serverless demo): one POST /run-code, output printed
+//   when it returns, no stdin — input() gets a clear note instead.
+// `runRequest` is a { id, code } snapshot so edits made while a program
+// runs don't change what's executing.
 export default function InteractiveTerminal({ runRequest, onStateChange }) {
   const hostRef = useRef(null);
   const termRef = useRef(null);
@@ -94,10 +97,45 @@ export default function InteractiveTerminal({ runRequest, onStateChange }) {
       term.options.disableStdin = true;
       stateCbRef.current?.(state);
     };
+    const write = (text) =>
+      term.write(String(text).replace(/\r?\n/g, "\r\n"));
 
     term.clear();
     term.reset();
     stateCbRef.current?.("running");
+
+    if (USE_HTTP_RUN) {
+      const controller = new AbortController();
+      fetch(`${API_BASE_URL}/run-code`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: runRequest.code }),
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`http-${res.status}`);
+          return res.json();
+        })
+        .then((data) => {
+          if (data.stdout) write(data.stdout);
+          if (data.stderr) write(`\x1b[31m${data.stderr}\x1b[0m`);
+          if (data.note) write(`\n\x1b[33m${data.note}\x1b[0m\n`);
+          const label = data.timed_out
+            ? "[Process stopped: time limit]"
+            : `[Process exited${data.exit_code ? ` with code ${data.exit_code}` : ""}]`;
+          write(`\n\x1b[2m${label}\x1b[0m\r\n`);
+          settle("exited");
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          console.error("acqr runner request failed:", err);
+          write(
+            "\r\n\x1b[31mCouldn't reach the runner. Check your connection and press Run again.\x1b[0m\r\n",
+          );
+          settle("error");
+        });
+      return () => controller.abort();
+    }
 
     const ws = new WebSocket(WS_URL);
     wsRef.current = ws;
