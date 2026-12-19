@@ -2,10 +2,10 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import Editor from "@monaco-editor/react";
 import IssueCard, { SeverityPill } from "./components/IssueCard";
 import { severityOf } from "./lib/issues";
+import { API_BASE_URL, USE_HTTP_RUN } from "./lib/api";
 // xterm is heavy and only needed after the first review.
 const InteractiveTerminal = lazy(() => import("./components/InteractiveTerminal"));
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const GITHUB_URL = "https://github.com/Pr1meGG/acqr";
 const IS_MAC =
   typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -551,7 +551,7 @@ export default function App() {
                       ? "not connected"
                       : "idle"}
               </span>
-              {termState === "running" && (
+              {termState === "running" && !USE_HTTP_RUN && (
                 <span className="drawer-hint">
                   input() works — click the terminal, type, press Enter
                 </span>
