@@ -68,7 +68,7 @@ function defineTheme(monaco) {
     colors: {
       "editor.background": "#0A0C10",
       "editor.foreground": "#D6DEE8",
-      "editorLineNumber.foreground": "#3F4756",
+      "editorLineNumber.foreground": "#8B95A7",
       "editorLineNumber.activeForeground": "#9AA4B2",
       "editorCursor.foreground": "#E6EAF2",
       "editor.selectionBackground": "#22304A",
@@ -88,6 +88,9 @@ function defineTheme(monaco) {
       "scrollbarSlider.background": "#232B3688",
       "scrollbarSlider.hoverBackground": "#2B333F99",
       "scrollbarSlider.activeBackground": "#39424F",
+      "editorOverviewRuler.border": "#00000000",
+      "editorOverviewRuler.background": "#0A0C10",
+      "scrollbar.shadow": "#00000000",
       focusBorder: "#22D3EE",
     },
   });
@@ -112,6 +115,20 @@ export default function App() {
   const editorRef = useRef(null);
   const decorationsRef = useRef([]);
   const abortRef = useRef(null);
+
+  // One health ping on load so the status bar tells the truth up front.
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    fetch(`${API_BASE_URL}/`, { signal: controller.signal })
+      .then((res) => setApiState(res.ok ? "ok" : "down"))
+      .catch(() => setApiState("down"))
+      .finally(() => clearTimeout(timeout));
+    return () => {
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, []);
 
   const loading = status === "reviewing";
   const stale = status === "done" && reviewedCode !== null && code !== reviewedCode;
@@ -149,8 +166,6 @@ export default function App() {
     setResult(null);
     setApplied(new Set());
     setSelectedIdx(0);
-    setConsoleOpen(true);
-    setRunRequest((prev) => ({ id: (prev?.id ?? 0) + 1, code: snapshot }));
 
     try {
       const res = await fetch(`${API_BASE_URL}/analyze`, {
@@ -167,6 +182,8 @@ export default function App() {
       setStatus("done");
       setApiState("ok");
       setMobileTab("tutor");
+      setConsoleOpen(true);
+      setRunRequest((prev) => ({ id: (prev?.id ?? 0) + 1, code: snapshot }));
     } catch (err) {
       if (controller.signal.aborted && controller.signal.reason !== "timeout") {
         return; // superseded by a newer review
@@ -179,13 +196,15 @@ export default function App() {
         );
       } else if (String(err?.message).startsWith("http-")) {
         setApiState("ok");
+        console.error("acqr review failed:", err);
         setReqError(
-          `The backend answered with an error (${err.message.replace("http-", "HTTP ")}). The snippet itself is fine to retry.`,
+          `The tutor service returned an error (${err.message.replace("http-", "HTTP ")}). Try again in a moment.`,
         );
       } else {
         setApiState("down");
+        console.error("acqr review failed:", err);
         setReqError(
-          "Couldn't reach the backend. If you're running acqr locally, check that the API server is up, then retry.",
+          "Couldn't reach the tutor service. Check your connection and try again.",
         );
       }
     } finally {
@@ -210,6 +229,13 @@ export default function App() {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
+
+  const runCode = useCallback(() => {
+    if (!code.trim() || termState === "running") return;
+    setConsoleOpen(true);
+    setMobileTab("output");
+    setRunRequest((prev) => ({ id: (prev?.id ?? 0) + 1, code }));
+  }, [code, termState]);
 
   const jumpToLine = useCallback((line) => {
     setMobileTab("code");
@@ -382,6 +408,21 @@ export default function App() {
     </button>
   );
 
+  const runButton = (extraClass = "") => (
+    <button
+      type="button"
+      className={`btn btn-ghost btn-run ${extraClass}`}
+      onClick={runCode}
+      disabled={!code.trim() || termState === "running"}
+      title={!code.trim() ? "Write some Python first" : "Run in the terminal without a review"}
+    >
+      <svg width="10" height="12" viewBox="0 0 10 12" fill="currentColor" aria-hidden="true">
+        <path d="M1 1.5v9l8-4.5-8-4.5Z" />
+      </svg>
+      {termState === "running" ? "Running…" : "Run"}
+    </button>
+  );
+
   return (
     <div className="app" data-tab={mobileTab}>
       <a className="skip" href="#editor-region">
@@ -409,6 +450,7 @@ export default function App() {
           <button type="button" className="btn btn-ghost" onClick={reset}>
             Reset
           </button>
+          {runButton()}
           {reviewButton()}
         </div>
       </header>
@@ -472,9 +514,14 @@ export default function App() {
                   tabSize: 4,
                   insertSpaces: true,
                   wordWrap: "off",
+                  overviewRulerLanes: 0,
+                  hideCursorInOverviewRuler: true,
                   scrollbar: {
+                    vertical: "auto",
+                    horizontal: "auto",
                     verticalScrollbarSize: 10,
                     horizontalScrollbarSize: 10,
+                    useShadows: false,
                   },
                 }}
               />
@@ -520,7 +567,7 @@ export default function App() {
                 </Suspense>
               ) : (
                 <div className="term-empty">
-                  Nothing run yet. Review your code and it executes here.
+                  Nothing run yet. Press Run, or review your code and it executes here.
                 </div>
               )}
             </div>
@@ -567,7 +614,8 @@ export default function App() {
                       <button
                         key={example.label}
                         type="button"
-                        className="chip"
+                        className={`chip ${code === example.code ? "is-selected" : ""}`}
+                        aria-pressed={code === example.code}
                         onClick={() => loadExample(example)}
                       >
                         {example.label}
@@ -575,8 +623,8 @@ export default function App() {
                     ))}
                   </div>
                   <p className="examples-note">
-                    Reviewing also runs your code in the terminal under the
-                    editor, so you can see what Python itself says.
+                    Run executes your code in the terminal under the editor.
+                    Reviewing runs it too, after the tutor has read it.
                   </p>
                 </div>
               </div>
@@ -600,7 +648,6 @@ export default function App() {
               <div className="error-card" role="alert">
                 <h2>The review didn't go through</h2>
                 <p>{reqError}</p>
-                <code className="error-endpoint">POST {API_BASE_URL}/analyze</code>
                 <button type="button" className="btn btn-retry" onClick={runAnalysis}>
                   Retry review
                 </button>
@@ -756,8 +803,10 @@ export default function App() {
           className={`status-api ${apiState === "ok" ? "is-ok" : apiState === "down" ? "is-down" : ""}`}
           title={
             apiState === "unknown"
-              ? "No request made yet this session"
-              : `Last request to ${API_BASE_URL}`
+              ? "Checking the tutor service…"
+              : apiState === "ok"
+                ? "Tutor service reachable"
+                : "Tutor service unreachable"
           }
         >
           API{" "}
@@ -765,7 +814,7 @@ export default function App() {
             ? "reachable"
             : apiState === "down"
               ? "unreachable"
-              : "not checked"}
+              : "checking…"}
         </span>
       </footer>
 
@@ -773,6 +822,7 @@ export default function App() {
         <button type="button" className="btn btn-ghost" onClick={reset}>
           Reset
         </button>
+        {runButton()}
         {reviewButton()}
       </div>
     </div>
