@@ -382,10 +382,142 @@ def detect_runtime_risks(code: str) -> List[Dict]:
     return issues
 
 
+def _mutable_default_issues(code: str, lines: List[str]) -> List[Dict]:
+    """Mutable-default issues whose fix is complete and runnable.
+
+    Changing ``basket=[]`` to ``basket=None`` alone breaks the function
+    (``None`` has no ``append``), so the suggested patch also inserts
+    ``if basket is None: basket = []`` as the first statement (after any
+    docstring), preserving the original container expression and indent.
+    Covers list/dict/set literals and ``list()``/``dict()``/``set()`` calls.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+
+    def is_mutable(node) -> bool:
+        if isinstance(node, (ast.List, ast.Dict, ast.Set)):
+            return True
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("list", "dict", "set")
+        )
+
+    issues = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        positional = list(node.args.posonlyargs) + list(node.args.args)
+        pairs = list(zip(positional[len(positional) - len(node.args.defaults):],
+                         node.args.defaults))
+        pairs += [(arg, default) for arg, default
+                  in zip(node.args.kwonlyargs, node.args.kw_defaults)
+                  if default is not None]
+        mutable = [(arg.arg, default) for arg, default in pairs
+                   if is_mutable(default)]
+        if not mutable or not node.body:
+            continue
+
+        def_indent = lines[node.lineno - 1][:node.col_offset]
+        first = node.body[0]
+        one_liner = first.lineno == node.lineno
+        if one_liner:
+            body_indent = def_indent + "    "
+        else:
+            prefix = lines[first.lineno - 1][:first.col_offset]
+            body_indent = prefix if prefix.strip() == "" else def_indent + "    "
+        unit = "\t" if body_indent.startswith("\t") else "    "
+        init_lines = []
+        for param, default in mutable:
+            initializer = ast.get_source_segment(code, default) or "[]"
+            init_lines.append(f"{body_indent}if {param} is None:")
+            init_lines.append(f"{body_indent}{unit}{param} = {initializer}")
+        init_block = "\n".join(init_lines)
+
+        changes = []
+        if one_liner:
+            # Expand `def f(x=[]): body` into header + init + body.
+            header = lines[node.lineno - 1][:first.col_offset].rstrip()
+            for param, default in sorted(mutable, key=lambda p: -p[1].col_offset):
+                segment = ast.get_source_segment(code, default)
+                if segment and segment in header:
+                    header = header.replace(segment, "None", 1)
+            body_text = lines[node.lineno - 1][first.col_offset:]
+            changes.append({
+                "line_start": node.lineno,
+                "line_end": node.lineno,
+                "replacement": f"{header}\n{init_block}\n{body_indent}{body_text}",
+            })
+        else:
+            # Signature: replace each mutable default with None, grouping
+            # defaults that share a line range into a single change.
+            by_range: Dict[tuple, list] = {}
+            for param, default in mutable:
+                by_range.setdefault((default.lineno, default.end_lineno),
+                                    []).append(default)
+            for (start, end), defaults in sorted(by_range.items()):
+                if start == end:
+                    text = lines[start - 1]
+                    for default in sorted(defaults, key=lambda d: -d.col_offset):
+                        text = (text[:default.col_offset] + "None"
+                                + text[default.end_col_offset:])
+                    replacement = text
+                else:
+                    replacement = (lines[start - 1][:defaults[0].col_offset]
+                                   + "None"
+                                   + lines[end - 1][defaults[-1].end_col_offset:])
+                changes.append({"line_start": start, "line_end": end,
+                                "replacement": replacement})
+            # Init block: after the docstring if there is one, else before
+            # the first statement (prepended to its first line).
+            is_docstring = (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            )
+            if is_docstring and len(node.body) > 1:
+                doc = "\n".join(lines[first.lineno - 1:first.end_lineno])
+                changes.append({
+                    "line_start": first.lineno,
+                    "line_end": first.end_lineno,
+                    "replacement": f"{doc}\n{init_block}",
+                })
+            else:
+                changes.append({
+                    "line_start": first.lineno,
+                    "line_end": first.lineno,
+                    "replacement": f"{init_block}\n{lines[first.lineno - 1]}",
+                })
+
+        names = ", ".join(f"`{param}`" for param, _ in mutable)
+        issues.append({
+            "line": node.lineno,
+            "type": "logical",
+            "message": "Mutable default argument",
+            "root_cause": "Default arguments evaluated once",
+            "severity": "medium",
+            "confidence": 0.95,
+            "source": ["heuristic"],
+            "fix": {"type": "patch", "changes": changes},
+            "explanation": (
+                f"A mutable default for {names} is created once and shared "
+                "across every function call, so changes leak between calls."
+            ),
+            "suggestion": (
+                "Use `None` as the default and create a fresh container "
+                "inside the function when the argument is `None`."
+            ),
+        })
+    return issues
+
+
 def detect_logical_and_lint_issues(code: str) -> List[Dict]:
     issues = []
     lines = code.splitlines()
-    
+    issues.extend(_mutable_default_issues(code, lines))
+
     # 1. Simple text-based heuristics
     for i, line in enumerate(lines):
         line_num = i + 1
@@ -410,25 +542,9 @@ def detect_logical_and_lint_issues(code: str) -> List[Dict]:
                     "suggestion": "Rename the variable to something else."
                 })
                 
-        # Mutable default argument
-        if trimmed.startswith("def ") and ("=[]" in trimmed.replace(" ", "")):
-            fix_line = line.replace("=[]", "=None").replace("= []", "= None")
-            issues.append({
-                "line": line_num,
-                "type": "logical",
-                "message": "Mutable default argument",
-                "root_cause": "Default arguments evaluated once",
-                "severity": "medium",
-                "confidence": 0.95,
-                "source": ["heuristic"],
-                "fix": {
-                    "type": "patch",
-                    "changes": [{"line_start": line_num, "line_end": line_num, "replacement": fix_line}]
-                },
-                "explanation": "Using a mutable default argument like `[]` causes the same list to be shared across function calls.",
-                "suggestion": "Replace `[]` with `None` and initialize it inside the function."
-            })
-            
+        # Mutable default argument: handled AST-based in
+        # _mutable_default_issues (fix must include in-function init).
+
         # Unsafe division
         if "/" in trimmed and not ("//" in trimmed or "/ 0" in trimmed or "/0" in trimmed):
             if "if " not in trimmed and "!= 0" not in trimmed:
