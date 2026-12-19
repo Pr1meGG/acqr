@@ -125,6 +125,93 @@ def test_logical_and_lint_heuristics(code, expected):
     assert expected in messages
 
 
+def _apply_fix(code, fix):
+    """Apply fix changes the way the frontend Apply button does."""
+    lines = code.split("\n")
+    for change in sorted(fix["changes"], key=lambda c: -c["line_start"]):
+        lines[change["line_start"] - 1:change["line_end"]] = \
+            change["replacement"].split("\n")
+    return "\n".join(lines)
+
+
+def _mutable_issue(code):
+    found = [i for i in detect_logical_and_lint_issues(code)
+             if i["message"] == "Mutable default argument"]
+    assert len(found) == 1
+    return found[0]
+
+
+def test_mutable_default_list_fix_runs_and_isolates_calls():
+    # Regression: fix used to only change [] to None, so applying it
+    # crashed with AttributeError: 'NoneType' has no 'append'.
+    code = (
+        "def add_item(item, basket=[]):\n"
+        "    basket.append(item)\n"
+        "    return basket\n"
+        "\n"
+        "print(add_item('pen'))\n"
+        "print(add_item('book'))\n"
+    )
+    fixed = _apply_fix(code, _mutable_issue(code)["fix"])
+    assert "basket=None" in fixed
+    assert "if basket is None:" in fixed
+    assert "basket = []" in fixed
+    namespace = {}
+    exec(fixed, namespace)
+    assert namespace["add_item"]("pen") == ["pen"]
+    assert namespace["add_item"]("book") == ["book"]
+    # Explicit argument still respected.
+    assert namespace["add_item"]("ruler", ["pen"]) == ["pen", "ruler"]
+
+
+def test_mutable_default_dict_fix_runs_and_isolates_calls():
+    code = (
+        "def tally(word, counts={}):\n"
+        "    counts[word] = counts.get(word, 0) + 1\n"
+        "    return counts\n"
+    )
+    fixed = _apply_fix(code, _mutable_issue(code)["fix"])
+    assert "counts=None" in fixed
+    assert "counts = {}" in fixed
+    namespace = {}
+    exec(fixed, namespace)
+    assert namespace["tally"]("a") == {"a": 1}
+    assert namespace["tally"]("b") == {"b": 1}
+
+
+def test_mutable_default_set_and_nested_indent_fix_runs():
+    code = (
+        "def outer():\n"
+        "    def collect(tag, seen=set()):\n"
+        "        seen.add(tag)\n"
+        "        return seen\n"
+        "    return collect\n"
+    )
+    fixed = _apply_fix(code, _mutable_issue(code)["fix"])
+    assert "        if seen is None:" in fixed
+    assert "            seen = set()" in fixed
+    namespace = {}
+    exec(fixed, namespace)
+    collect = namespace["outer"]()
+    assert collect("x") == {"x"}
+    assert collect("y") == {"y"}
+
+
+def test_mutable_default_fix_preserves_docstring_position():
+    code = (
+        "def add_item(item, basket=[]):\n"
+        '    """Add an item."""\n'
+        "    basket.append(item)\n"
+        "    return basket\n"
+    )
+    fixed = _apply_fix(code, _mutable_issue(code)["fix"])
+    namespace = {}
+    exec(fixed, namespace)
+    assert namespace["add_item"].__doc__ == "Add an item."
+    assert namespace["add_item"]("pen") == ["pen"]
+    assert namespace["add_item"]("book") == ["book"]
+
+
 def test_validate_and_repair_fix_rejects_fix_that_breaks_clean_code():
     fix = {"type": "patch",
            "changes": [{"line_start": 1, "line_end": 1, "replacement": "x = = 1"}]}
