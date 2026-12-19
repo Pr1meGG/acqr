@@ -1,0 +1,11 @@
+# Vercel serverless function deps (api/index.py -> backend/main.py).
+# Mirrors backend/requirements.txt minus uvicorn/websockets, which only
+# the local/Docker server needs. Keep versions in sync with backend/.
+fastapi==0.168.3
+pydantic==2.14.4
+pylint==4.2.0
+python-dotenv==1.2.4
+# Optional Gemini layer; exercised only when GEMINI_API_KEY is set
+# (it is, in Vercel Production + Preview). Deprecated upstream in
+# favour of google-genai; see README limitations.
+google-generativeai==0.8.6
