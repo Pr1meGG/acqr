@@ -9,10 +9,13 @@ severity first — the line, what is wrong in plain words, and a fix you can
 apply or ignore. It does not write the program for you. A separate **Run**
 button executes the snippet in the built-in terminal without a review.
 
-**[Frontend demo](https://acqr-kappa.vercel.app)** — this shows the UI, but
-no backend is deployed behind it yet, so Review and Run will not work for
-visitors there. To use the tutor, run the backend locally (below) or deploy
-it and build the frontend with `VITE_API_URL` pointing at it.
+**[Live demo](https://acqr-kappa.vercel.app)** — Review and Run both work
+there. The frontend and the FastAPI backend deploy together on Vercel: the
+backend runs as a Python serverless function under `/api` (see
+`api/index.py`), so there is no separate backend host and no spin-up wait.
+One difference from local: the deployed Run is one-shot HTTP execution
+(8-second cap, no stdin), so `input()` only works in the local/Docker
+WebSocket terminal.
 
 [![CI](https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml/badge.svg)](https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -25,11 +28,16 @@ it and build the frontend with `VITE_API_URL` pointing at it.
 
 ```
 React + Monaco (frontend/)          FastAPI (backend/)
-  editor, lesson pane,      ──POST /analyze──▶  analysis pipeline
+  editor, tutor pane,       ──POST /analyze──▶  analysis pipeline
   xterm terminal            ◀── issues JSON ──
-                            ──WS /ws/run-code─▶ subprocess executor
-                            ◀── streamed output (input() works)
+                            ──POST /run-code─▶ subprocess executor (deployed)
+                            ──WS /ws/run-code─▶ subprocess executor (local,
+                                                 streamed, input() works)
 ```
+
+On Vercel the same FastAPI app is mounted under `/api` by
+`api/index.py` and the frontend calls it same-origin; locally uvicorn
+serves it on port 8000 and the frontend talks to that instead.
 
 Analysis is deterministic first, AI second:
 
@@ -73,7 +81,12 @@ Output tabs with the Run and Review actions pinned at the bottom.
 | --- | --- |
 | `GET /` | Health check: `{"status": "ok", ...}` |
 | `POST /analyze` | Body `{"code": "..."}` → `{"errors": [...]}`. Each issue has `line`, `type`, `error`, `short_explanation`, `explanation`, `suggestion`, `fix` (nullable), `severity`, `confidence`, `source`. Clean code returns an empty list. |
-| `WS /ws/run-code` | Send the code as one text message; stdout/stderr stream back, and further messages are fed to the process as stdin, so `input()` works. Ends with `[Process exited]`. |
+| `POST /run-code` | Body `{"code": "..."}` → `{"stdout", "stderr", "exit_code", "timed_out", "note"}`. One-shot execution for the deployed demo: 8-second cap, no stdin, so `input()` returns a note instead of hanging. |
+| `WS /ws/run-code` | Local/Docker only. Send the code as one text message; stdout/stderr stream back, and further messages are fed to the process as stdin, so `input()` works. Ends with `[Process exited]`. |
+
+On the Vercel deployment these live under `/api` (`POST /api/analyze`,
+`POST /api/run-code`, `GET /api/`). Code payloads are capped at 20,000
+characters.
 
 ## Run it locally
 
@@ -101,9 +114,12 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173. The frontend talks to `http://localhost:8000`
-by default; set `VITE_API_URL` (see `frontend/.env.example`) if your
-backend is elsewhere. Vite inlines it at build time.
+Open http://localhost:5173. In dev the frontend talks to
+`http://localhost:8000`; a production build with no configuration calls
+same-origin `/api` (the Vercel function). Set `VITE_API_URL` (see
+`frontend/.env.example`) to point at a backend elsewhere — that also
+switches Run back to the WebSocket terminal. Vite inlines it at build
+time.
 
 ### Tests
 
@@ -125,20 +141,25 @@ docker compose up --build
 
 Publishes the API on http://localhost:8000. `GEMINI_API_KEY` is passed
 through from your shell if set. The frontend is a static build and is not
-in the image; run it with `npm run dev` or deploy `frontend/dist` anywhere
-static, with `VITE_API_URL` pointing at the backend.
+in the image; run it with `npm run dev`, or deploy the whole repo to
+Vercel (`vercel.json` builds the frontend and routes `/api` to the
+Python function; set `GEMINI_API_KEY` in the Vercel project to enable
+the Gemini layer there).
 
 ## Project structure
 
 ```
+api/index.py              Vercel serverless entry: mounts backend app at /api
+vercel.json               frontend build + /api routing
+requirements.txt          serverless function deps (backend minus uvicorn)
 backend/
   main.py                 FastAPI app, CORS, health route
-  routers/review.py       /analyze and /ws/run-code
+  routers/review.py       /analyze, /run-code, /ws/run-code
   models/schemas.py       request models
   services/
     analyzer.py           AST → heuristics → pylint → optional Gemini merge
     ai_explainer.py       Gemini call + in-memory cache (optional layer)
-    executor.py           subprocess runner behind the terminal WebSocket
+    executor.py           subprocess runners (HTTP one-shot + WS terminal)
     feedback_engine.py    confidence adjustment from recorded feedback
   tests/                  pytest suite + 100-snippet fixture corpus
 frontend/
@@ -150,16 +171,20 @@ Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 
 ## Limitations, honestly
 
-- **The executor is not a sandbox.** Code from the terminal runs in a
-  subprocess as the server user, with a 60-second timeout and no CPU,
-  memory, filesystem, or network limits. Fine for running your own
-  snippets locally; do not expose it to untrusted traffic as-is.
-- **CORS is wide open** (`allow_origins=["*"]`) and there is **no auth**.
-  That matches a local/demo setup with no accounts or cookies, nothing more.
-- **No hosted backend.** The Vercel deployment is the static frontend only
-  and `VITE_API_URL` is not set there, so it falls back to
-  `http://localhost:8000` in the visitor's browser. Review and Run need a
-  backend you run or deploy yourself.
+- **The executor is not a sandbox.** Code runs in a subprocess as the
+  server/function user with no CPU, memory, filesystem, or network
+  limits beyond the clock: 60 seconds for the local WebSocket terminal,
+  8 seconds (plus code/output size caps) for the deployed HTTP runner.
+  That bounds a single request; it is not isolation. A determined
+  snippet can still read whatever the function can read, so treat the
+  public demo accordingly.
+- **CORS is wide open** (`allow_origins=["*"]`) and there is **no auth**
+  or rate limiting. That matches a demo with no accounts or cookies,
+  nothing more.
+- **Serverless execution is one-shot.** The deployed demo runs code over
+  HTTP, so there is no interactive stdin: `input()` gets EOF and a note
+  pointing at the local setup. The Gemini cache and feedback store are
+  per-instance memory on Vercel and reset on cold starts.
 - **Heuristics can be wrong.** They are regex/AST pattern checks, e.g.
   any division by a variable is flagged as "unsafe division" even when
   you already checked it elsewhere. Treat them as hints.
