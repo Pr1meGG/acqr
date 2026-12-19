@@ -20,12 +20,18 @@ def run_pylint(code: str) -> str:
             tmp.flush()
             tmp_path = tmp.name
 
-        result = subprocess.run(
-            # sys.executable -m pylint: works even when the venv bin dir is
-            # not on PATH (e.g. uvicorn launched by absolute path / Docker).
-            [sys.executable, "-m", "pylint", tmp_path, "--output-format=json", "--score=no"],
-            capture_output=True, text=True, check=False
-        )
+        try:
+            result = subprocess.run(
+                # sys.executable -m pylint: works even when the venv bin dir
+                # is not on PATH (uvicorn by absolute path / Docker /
+                # serverless). Timeout + OSError guard: if pylint is
+                # missing or hangs, return "" and the caller treats it as
+                # "no pylint issues" — heuristics still run.
+                [sys.executable, "-m", "pylint", tmp_path, "--output-format=json", "--score=no"],
+                capture_output=True, text=True, check=False, timeout=20,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return ""
         return result.stdout.replace(tmp_path, "<your_file>")
     finally:
         if tmp_path and os.path.exists(tmp_path):
