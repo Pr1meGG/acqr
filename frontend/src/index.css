@@ -9,8 +9,8 @@
   --border: #1e242e;
   --border-strong: #2b333f;
   --text: #e6eaf2;
-  --muted: #9aa4b2;
-  --faint: #7c8594;
+  --muted: #aeb8c6;
+  --faint: #98a2b3;
 
   --cyan: #22d3ee;
   --cyan-ink: #062a33;
@@ -603,6 +603,14 @@ button:disabled {
   background: var(--violet-tint);
 }
 
+.chip.is-selected {
+  border-color: var(--violet);
+  background: rgba(167, 139, 250, 0.22);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--violet);
+}
+
 .examples-note {
   margin: 14px 0 0;
   color: var(--faint);
@@ -686,14 +694,6 @@ button:disabled {
   line-height: 1.55;
 }
 
-.error-endpoint {
-  display: block;
-  margin: 0 0 14px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--faint);
-  word-break: break-all;
-}
 
 .btn-retry {
   border-color: var(--border-strong);
