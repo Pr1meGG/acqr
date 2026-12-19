@@ -66,9 +66,9 @@ def test_analyze_endpoint_does_not_call_the_execution_handler(monkeypatch):
 
     def fail_if_called(*args, **kwargs):
         execution_calls.append((args, kwargs))
-        raise AssertionError("/analyze must not invoke run_python_code")
+        raise AssertionError("/analyze must not invoke the executor")
 
-    monkeypatch.setattr(review, "run_python_code", fail_if_called)
+    monkeypatch.setattr(review, "run_python_interactive", fail_if_called)
 
     payload = review.analyze(CodeRequest(code="if True\n    pass"))
 
