@@ -6,7 +6,10 @@ import hashlib
 import logging
 import time
 from dotenv import load_dotenv
-import google.generativeai as genai
+
+# google.generativeai is imported lazily inside generate_llm_insights:
+# it is a heavy SDK (grpc + googleapiclient) and the serverless cold
+# start should not pay for it when no GEMINI_API_KEY is configured.
 
 load_dotenv()
 
@@ -52,6 +55,11 @@ def generate_llm_insights(code: str, static_issues: list = None):
         logger.debug("GEMINI_API_KEY not set; skipping AI layer")
         return None
 
+    try:
+        import google.generativeai as genai
+    except ImportError:
+        logger.warning("google-generativeai not installed; skipping AI layer")
+        return None
     genai.configure(api_key=api_key)
     # Using the updated model for better performance
     model = genai.GenerativeModel("gemini-2.5-flash")
