@@ -39,12 +39,45 @@ def test_analyze_rejects_non_string_code():
 
 
 def test_removed_routes_are_gone():
-    # POST /run-code and POST /feedback were unused by the frontend and
-    # removed; execution happens over the WebSocket only.
-    assert client.post("/run-code", json={"code": "print(1)"}).status_code == 404
+    # POST /feedback was unused by the frontend and removed.
     assert client.post(
         "/feedback", json={"issue_key": "x", "was_correct": True}
     ).status_code == 404
+
+
+def test_run_code_http_prints_and_exits_zero():
+    response = client.post("/run-code", json={"code": "print('hello from acqr')\n"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["stdout"] == "hello from acqr\n"
+    assert body["stderr"] == ""
+    assert body["exit_code"] == 0
+    assert body["timed_out"] is False
+    assert body["note"] is None
+
+
+def test_run_code_http_reports_stderr_and_exit_code():
+    response = client.post(
+        "/run-code", json={"code": "raise ValueError('boom')\n"}
+    )
+    body = response.json()
+    assert body["exit_code"] == 1
+    assert "ValueError: boom" in body["stderr"]
+
+
+def test_run_code_http_input_gets_clear_note_not_hang():
+    response = client.post(
+        "/run-code", json={"code": "name = input('name? ')\nprint(name)\n"}
+    )
+    body = response.json()
+    assert body["timed_out"] is False
+    assert "input()" in body["note"]
+    assert "locally" in body["note"]
+
+
+def test_run_code_http_rejects_oversized_code():
+    response = client.post("/run-code", json={"code": "x = 1\n" * 5000})
+    assert response.status_code == 422
 
 
 def test_websocket_runs_code_and_streams_output():
