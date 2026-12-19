@@ -1,0 +1,14 @@
+.git
+.github
+frontend
+docs
+**/node_modules
+**/__pycache__
+**/.venv
+**/venv
+**/.env
+**/.env.*
+!**/.env.example
+backend/tests
+*.md
+LICENSE
