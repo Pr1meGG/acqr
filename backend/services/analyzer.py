@@ -1,6 +1,7 @@
 import os
 import tempfile
 import subprocess
+import sys
 import json
 import ast
 import re
@@ -20,7 +21,9 @@ def run_pylint(code: str) -> str:
             tmp_path = tmp.name
 
         result = subprocess.run(
-            ["pylint", tmp_path, "--output-format=json", "--score=no"],
+            # sys.executable -m pylint: works even when the venv bin dir is
+            # not on PATH (e.g. uvicorn launched by absolute path / Docker).
+            [sys.executable, "-m", "pylint", tmp_path, "--output-format=json", "--score=no"],
             capture_output=True, text=True, check=False
         )
         return result.stdout.replace(tmp_path, "<your_file>")
@@ -331,7 +334,6 @@ def detect_runtime_risks(code: str) -> List[Dict]:
                     }
                 ]
             }
-            print("[DEBUG] HEURISTIC FIX GENERATED:", fix)
             
             issues.append({
                 "line": line_num,
@@ -358,7 +360,6 @@ def detect_runtime_risks(code: str) -> List[Dict]:
                     }
                 ]
             }
-            print("[DEBUG] HEURISTIC FIX GENERATED:", fix)
             
             issues.append({
                 "line": line_num,
@@ -642,7 +643,6 @@ def detect_syntax_errors(code: str) -> List[Dict]:
 _BLOCK_KW_RE  = re.compile(r'^(if|elif|else|for|while|def|class|with|try|except|finally)\b')
 _CONTROL_RE   = re.compile(r'^(if|elif|for|while|with)\b')
 _INVALID_OP   = re.compile(r'===|!==')
-_WALRUS_LIKE  = re.compile(r'===')
 
 def detect_structural_issues(code: str) -> List[Dict]:
     """
@@ -687,7 +687,6 @@ def detect_structural_issues(code: str) -> List[Dict]:
         # ── 2. Invalid JS-style operators ─────────────────────────────────────
         if _INVALID_OP.search(no_comment):
             op  = "===" if "===" in no_comment else "!=="
-            fix = no_comment.replace("===", "==").replace("!==", "!=")
             issues.append({
                 "line"       : line_num,
                 "type"       : "syntax",
@@ -762,7 +761,6 @@ def detect_structural_issues(code: str) -> List[Dict]:
 ALLOWED_MESSAGE_IDS = {"E0001", "E0401", "E0601", "E0602"}
 
 def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
-    print("\n[DEBUG] --- STARTING ANALYZE_CODE (3-layer pipeline) ---")
 
     # ═══════════════════════════════════════════════════════════════════════════
     # LAYER 1 — Syntax gate (ast.parse)
@@ -776,8 +774,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
     # regardless of whether ast.parse already failed.
     structural_issues = detect_structural_issues(code)
 
-    print("\n[DEBUG] SYNTAX (ast) ISSUES:", syntax_issues)
-    print("[DEBUG] STRUCTURAL ISSUES  :", structural_issues)
 
     # Merge structural into syntax list, deduped by (line, type)
     seen_keys: set[tuple] = {(s["line"], s["type"]) for s in syntax_issues}
@@ -786,11 +782,21 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         if key not in seen_keys:
             syntax_issues.append(s)
             seen_keys.add(key)
+        else:
+            # Same line/type as the ast issue: keep the ast entry, but adopt
+            # the structural fix/explanation when ast has none (e.g. `===`
+            # reads as generic "invalid syntax" to ast, while the structural
+            # scanner knows the exact repair).
+            existing = next(i for i in syntax_issues if (i["line"], i["type"]) == key)
+            if not existing.get("fix") and s.get("fix"):
+                existing["fix"] = s["fix"]
+                existing["message"] = s["message"]
+                existing["explanation"] = s["explanation"]
+                existing["suggestion"] = s["suggestion"]
 
     # If ANY syntax issue was found, skip pylint + heuristics + AI and return
     # immediately. A broken file can't be meaningfully linted.
     if syntax_issues:
-        print("[DEBUG] Syntax errors found — returning Layer 1 results immediately.")
         final = []
         for issue in syntax_issues:
             raw_msg   = issue.get("message", "")
@@ -804,8 +810,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
                 fix = validated
                 if repaired_sugg:
                     issue["suggestion"] = repaired_sugg
-
-            bpeid_rec = None
 
             err_item = {
                 "issue_key"        : issue_key,
@@ -822,17 +826,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
                 "confidence"       : issue.get("confidence"),
             }
 
-            if bpeid_rec:
-                err_item["mental_model"] = bpeid_rec.get("mental_model")
-                err_item["remediation"] = bpeid_rec.get("remediation")
-                if bpeid_rec.get("explanation"):
-                    explanation_data = bpeid_rec["explanation"]
-                    eli5 = explanation_data.get("eli5")
-                    if eli5:
-                        err_item["explanation"] = eli5
-                        err_item["short_explanation"] = eli5
-                    err_item["why_it_happened"] = explanation_data.get("why_it_happened")
-                    err_item["how_to_avoid"] = explanation_data.get("how_to_avoid")
 
             final.append(err_item)
         return {"errors": final}
@@ -845,8 +838,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         + detect_runtime_risks(code)
         + detect_logical_and_lint_issues(code)
     )
-    intent_issues = []
-    print("\n[DEBUG] HEURISTIC ISSUES:", heuristic_issues)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # LAYER 3 — Pylint (lint only — runs AFTER syntax passes)
@@ -873,7 +864,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
             "raw_err"  : err,
         })
 
-    print("\n[DEBUG] PYLINT ISSUES:", static_issues)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # AI Enhancement (optional, non-blocking)
@@ -898,7 +888,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
                     "explanation": g_exp,
                     "suggestion" : g_sugg,
                 })
-    print(f"\n[DEBUG] MERGE INPUT — static:{len(static_issues)} heuristic:{len(heuristic_issues)} intent:{len(intent_issues)} ai:{len(ai_issues)}")
 
     # 5. Normalization and Deduplication
     merged_map = {}
@@ -930,21 +919,7 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         else:
             merged_map[key] = h_issue
 
-    # PRIORITY 3: Intent
-    for i_issue in intent_issues:
-        key = get_key(i_issue)
-        if key in merged_map:
-            existing = merged_map[key]
-            if "intent" not in existing["source"]:
-                existing["source"].append("intent")
-            existing["fix"] = i_issue.get("fix") or existing.get("fix")
-            existing["explanation"] = i_issue.get("explanation") or existing.get("explanation")
-            existing["suggestion"] = i_issue.get("suggestion") or existing.get("suggestion")
-            existing["message"] = i_issue.get("message") or existing.get("message")
-        else:
-            merged_map[key] = i_issue
-
-    # PRIORITY 4: AI
+    # PRIORITY 3: AI
     for ai_issue in ai_issues:
         key = get_key(ai_issue)
         if key in merged_map:
@@ -968,8 +943,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         else:
             merged_map[key] = ai_issue
 
-    print("\n[DEBUG] MERGED ISSUES (Map keys):")
-    print(list(merged_map.keys()))
 
     # 6. Final Output Formatting (Maintaining Frontend Compatibility)
     errors_list = []
@@ -995,12 +968,6 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
         full_explanation = issue.get("explanation") or ""
         short_expl = make_short_explanation(full_explanation, issue.get("type", ""), raw_msg)
 
-        # Retrieve linter message-id if it came from static pylint
-        raw_err = issue.get("raw_err", {})
-        message_id = raw_err.get("message-id") if raw_err else None
-        
-        bpeid_rec = None
-
         err_item = {
             "issue_key": issue_key,
             "line": issue.get("line"),
@@ -1016,45 +983,12 @@ def analyze_code(code: str) -> Dict[str, List[Dict[str, Any]]]:
             "confidence": adjusted_conf
         }
 
-        # Inject BPEID details
-        if bpeid_rec:
-            err_item["mental_model"] = bpeid_rec.get("mental_model")
-            err_item["remediation"] = bpeid_rec.get("remediation")
-            if bpeid_rec.get("explanation"):
-                explanation_data = bpeid_rec["explanation"]
-                eli5 = explanation_data.get("eli5")
-                if eli5:
-                    err_item["explanation"] = eli5
-                    err_item["short_explanation"] = eli5
-                err_item["why_it_happened"] = explanation_data.get("why_it_happened")
-                err_item["how_to_avoid"] = explanation_data.get("how_to_avoid")
 
         errors_list.append(err_item)
 
-    # 7. Safety Rule: if all sources empty and AI was unavailable
-    if not errors_list and not ai_insight:
-        errors_list.append({
-            "line": 0,
-            "type": "system",
-            "error": "Advanced analysis unavailable",
-            "short_explanation": "Deep analysis is temporarily unavailable.",
-            "explanation": "Static analysis found no issues. AI-based deep analysis is temporarily unavailable.",
-            "suggestion": "Try again later for deeper insights.",
-            "source": ["system"],
-            "fix": None,
-            "root_cause": None,
-            "severity": "low",
-            "confidence": None
-        })
-
-    # 8. Logging
-    print(f"[Analyze] Static issues: {len(static_issues)}")
-    print(f"[Analyze] AI issues: {len(ai_issues)}")
-    print(f"[Analyze] Merged issues: {len(errors_list)}")
-
+    # No issues found is a valid result: return an empty list rather than
+    # a placeholder "system" issue (the UI renders [] as "no blocking errors").
     final_response = {"errors": errors_list}
-    print("\n[DEBUG] FINAL RESPONSE:")
-    print(final_response)
 
     return final_response
 
