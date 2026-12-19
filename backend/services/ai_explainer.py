@@ -1,11 +1,15 @@
-import os
-import json
-import re
 import asyncio
 import hashlib
+import json
 import logging
+import os
+import re
 import time
+from threading import Lock
+from typing import Literal
+
 from dotenv import load_dotenv
+from pydantic import BaseModel, Field
 
 # google.generativeai is imported lazily inside generate_llm_insights:
 # it is a heavy SDK (grpc + googleapiclient) and the serverless cold
@@ -15,54 +19,65 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-# Simple in-memory cache
-# Structure: { "hash_key": {"data": dict, "timestamp": float} }
-_AI_CACHE = {}
-CACHE_TTL_SECONDS = 300  # 5 minutes
+CACHE_LIMIT = 128
+_CACHE_LOCK = Lock()
+CACHE_TTL_SECONDS = 300
+AI_TIMEOUT_SECONDS = 5
 
 
+class _Issue(BaseModel):
+    line: int = Field(ge=1)
+    type: Literal["syntax", "runtime", "logical", "lint"]
+    message: str = Field(min_length=1)
+    root_cause: str | None = None
+    severity: Literal["low", "medium", "high"] = "medium"
+    confidence: float = Field(default=0.9, ge=0, le=1, allow_inf_nan=False)
 
-async def _generate_with_retry(model, prompt: str):
-    try:
-        response = await model.generate_content_async(
+
+class _Change(BaseModel):
+    line_start: int = Field(ge=1)
+    line_end: int
+    replacement: str
+
+
+class _Patch(BaseModel):
+    type: Literal["patch"]
+    changes: list[_Change] = Field(min_length=1)
+
+
+class _Review(BaseModel):
+    issues: list[_Issue]
+    fix: _Patch | None = None
+    explanation: str | None = None
+    suggestion: str | None = None
+
+
+async def _generate(model, prompt: str):
+    response = await asyncio.wait_for(
+        model.generate_content_async(
             prompt,
-            generation_config={"response_mime_type": "application/json"}
-        )
-        return response.text
-    except Exception as e:
-        logger.warning("Gemini request failed: %s: %s", type(e).__name__, e)
-        return None
+            generation_config={"response_mime_type": "application/json"},
+            request_options={"timeout": AI_TIMEOUT_SECONDS},
+        ),
+        timeout=AI_TIMEOUT_SECONDS,
+    )
+    return response.text
 
 
-def generate_llm_insights(code: str, static_issues: list = None):
-    # Generate cache key using SHA256 based ONLY on the code
-    cache_key = hashlib.sha256(code.encode("utf-8")).hexdigest()
+_AI_CACHE: dict[str, tuple[float, _Review]] = {}
 
-    if cache_key in _AI_CACHE:
-        cached_entry = _AI_CACHE[cache_key]
-        if time.time() - cached_entry["timestamp"] < CACHE_TTL_SECONDS:
-            logger.debug("AI cache hit")
-            return cached_entry["data"]
-        else:
-            logger.debug("AI cache entry expired")
-            del _AI_CACHE[cache_key]
 
-    logger.debug("AI cache miss")
-
-    api_key = os.getenv("GEMINI_API_KEY")
-
+def generate_llm_insights(code: str, static_issues: list | None = None):
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        logger.debug("GEMINI_API_KEY not set; skipping AI layer")
         return None
 
-    try:
-        import google.generativeai as genai
-    except ImportError:
-        logger.warning("google-generativeai not installed; skipping AI layer")
-        return None
-    genai.configure(api_key=api_key)
-    # Using the updated model for better performance
-    model = genai.GenerativeModel("gemini-2.5-flash")
+    cache_key = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    with _CACHE_LOCK:
+        cached = _AI_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < CACHE_TTL_SECONDS:
+        # Patch validation may repair a replacement in place.
+        return cached[1].model_dump()
 
     static_issues_text = ""
     if static_issues:
@@ -141,25 +156,33 @@ Now analyze this code:
 """
 
     try:
-        raw_text = asyncio.run(_generate_with_retry(model, prompt))
+        import google.generativeai as genai
 
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel("gemini-2.5-flash")
+        raw_text = asyncio.run(_generate(model, prompt))
         if not raw_text:
             return None
 
-        raw_text = raw_text.strip()
-
-        # remove markdown just in case
-        cleaned = re.sub(r"^```json\s*", "", raw_text)
+        cleaned = re.sub(r"^```json\s*", "", raw_text.strip())
         cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-
-        data = json.loads(cleaned)
-
-        # Store in cache after a successful response
-        _AI_CACHE[cache_key] = {"data": data, "timestamp": time.time()}
-
-        # We are returning the raw parsed JSON to the frontend
-        return data
-
-    except Exception as e:
-        logger.warning("AI layer failed: %s", e)
+        review = _Review.model_validate(json.loads(cleaned), strict=True)
+        last_line = len(code.splitlines())
+        if any(issue.line > last_line for issue in review.issues):
+            return None
+        if review.fix and any(
+            not change.line_start <= change.line_end <= last_line
+            for change in review.fix.changes
+        ):
+            return None
+    except Exception as exc:
+        # SDK failures and validation messages can contain user code or secrets.
+        logger.warning("Skipping Gemini review (%s)", type(exc).__name__)
         return None
+
+    with _CACHE_LOCK:
+        _AI_CACHE.pop(cache_key, None)
+        if len(_AI_CACHE) >= CACHE_LIMIT:
+            _AI_CACHE.pop(next(iter(_AI_CACHE)))
+        _AI_CACHE[cache_key] = (time.monotonic(), review)
+    return review.model_dump()
