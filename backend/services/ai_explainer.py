@@ -1,30 +1,22 @@
 import os
 import json
 import re
-import ast
 import asyncio
 import hashlib
+import logging
 import time
 from dotenv import load_dotenv
 import google.generativeai as genai
-from google.api_core import exceptions as google_exceptions
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 # Simple in-memory cache
 # Structure: { "hash_key": {"data": dict, "timestamp": float} }
 _AI_CACHE = {}
 CACHE_TTL_SECONDS = 300  # 5 minutes
 
-
-def is_valid_python(code):
-    try:
-        if not code or not code.strip():
-            return False
-        ast.parse(code)
-        return True
-    except:
-        return False
 
 
 async def _generate_with_retry(model, prompt: str):
@@ -35,7 +27,7 @@ async def _generate_with_retry(model, prompt: str):
         )
         return response.text
     except Exception as e:
-        print(f"[AI Layer] Error generating content: {type(e).__name__} - {e}")
+        logger.warning("Gemini request failed: %s: %s", type(e).__name__, e)
         return None
 
 
@@ -46,18 +38,18 @@ def generate_llm_insights(code: str, static_issues: list = None):
     if cache_key in _AI_CACHE:
         cached_entry = _AI_CACHE[cache_key]
         if time.time() - cached_entry["timestamp"] < CACHE_TTL_SECONDS:
-            print("[AI Cache] HIT - Returning cached AI response.")
+            logger.debug("AI cache hit")
             return cached_entry["data"]
         else:
-            print("[AI Cache] EXPIRED - Evicting stale entry.")
+            logger.debug("AI cache entry expired")
             del _AI_CACHE[cache_key]
 
-    print("[AI Cache] MISS - Fetching new AI response...")
+    logger.debug("AI cache miss")
 
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
-        print("[AI Layer] API Key missing.")
+        logger.debug("GEMINI_API_KEY not set; skipping AI layer")
         return None
 
     genai.configure(api_key=api_key)
@@ -161,5 +153,5 @@ Now analyze this code:
         return data
 
     except Exception as e:
-        print("[AI ERROR]", e)
+        logger.warning("AI layer failed: %s", e)
         return None
