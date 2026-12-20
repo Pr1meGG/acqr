@@ -1,205 +1,203 @@
 <div align="center">
+  <img src="frontend/public/logo/lockup.svg" alt="ACQR · Code Review" width="340" />
 
-<img src="frontend/public/logo/lockup.svg" alt="acqr" width="320" />
+  <h1>ACQR · A Python tutor in the editor</h1>
 
-### A quiet tutor for Python.
+  <p>Find the line that went wrong, understand the cause, and try a fix.</p>
 
-Paste a few lines, press **Review my code**. acqr lists what it finds,
-severity first — the line, what is wrong in plain words, and a fix you can
-apply or ignore. It does not write the program for you. A separate **Run**
-button executes the snippet in the built-in terminal without a review.
+  <p>
+    <a href="https://acqr-kappa.vercel.app"><strong>Open the live demo</strong></a> ·
+    <a href="#review-workflow">Review workflow</a> ·
+    <a href="#quickstart">Quickstart</a> ·
+    <a href="#api">API</a> ·
+    <a href="#project-structure">Project structure</a>
+  </p>
 
-**[Live demo](https://acqr-kappa.vercel.app)** — Review and Run both work
-there. The frontend and the FastAPI backend deploy together on Vercel: the
-backend runs as a Python serverless function under `/api` (see
-`api/index.py`), so there is no separate backend host and no spin-up wait.
-One difference from local: the deployed Run is one-shot HTTP execution
-(8-second cap, no stdin), so `input()` only works in the local/Docker
-WebSocket terminal.
-
-[![CI](https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml/badge.svg)](https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-
-<img src="docs/hero.gif" alt="acqr workspace: Monaco editor, tutor pane, and terminal" width="760" />
-
+  <a href="https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Pr1meGG/acqr/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </div>
 
-## How it works
+ACQR reviews short Python programs with Python's parser, targeted rules and Pylint.
+Each finding points to a line and explains what to check next. The core review
+works without an API key. Gemini can add explanations and further findings.
 
+> [!IMPORTANT]
+> Both **Run** and **Review my code** execute the snippet on the server.
+> Use trusted examples only. Keep secrets and private code out of the public demo.
+> When Gemini is enabled, the backend may send the snippet to Google.
+
+<p align="center">
+  <img src="docs/hero.gif" alt="Reviewing a Python snippet in the Monaco editor with tutor feedback and terminal output" width="860" />
+</p>
+
+## Try a review
+
+1. Open the [demo](https://acqr-kappa.vercel.app) and select **Missing colon**.
+2. Choose **Review my code** or press **Ctrl+Enter** (**⌘+Enter** on macOS).
+3. Select the issue to jump to its line. Compare the proposed change with the original, then choose **Apply fix**.
+4. Review again to check the result. Use **Run** to execute a snippet without requesting feedback.
+
+The tutor sorts findings by severity and line. Editing the snippet invalidates
+the previous patch. Applied changes can be undone in the editor.
+
+## Review workflow
+
+The React client sends a snapshot of the editor to FastAPI. Analysis and
+execution are separate requests. Calling the analysis API alone does not run the program.
+
+```mermaid
+flowchart TD
+    Editor["Monaco editor"] -->|Review my code| Review["POST /analyze"]
+    Review --> Parse{"Valid Python syntax?"}
+    Parse -->|No| Syntax["Parser error and structural hints"]
+    Parse -->|Yes| Rules["AST and pattern checks"]
+    Rules --> Lint{"Usable Pylint report?"}
+    Lint -->|Yes| Selected["Selected lint findings"]
+    Lint -->|No| Names["Symbol table and AST name checks"]
+    Selected --> Key{"Gemini key set?"}
+    Names --> Key
+    Key -->|No| Merge["Merge findings and check patches"]
+    Key -->|Yes| Model["Optional Gemini review"]
+    Model -->|Valid response| Merge
+    Model -->|Timeout or failure| Merge
+    Syntax --> Tutor["Tutor panel"]
+    Merge --> Tutor
+    Tutor -->|After review| Execute["Run the reviewed snapshot"]
+    Editor -->|Run only| Execute
+    Execute --> HTTP["Vercel · HTTP"]
+    Execute --> WS["Local or Docker · WebSocket"]
+    HTTP --> Terminal["Terminal output"]
+    WS --> Terminal
 ```
-React + Monaco (frontend/)          FastAPI (backend/)
-  editor, tutor pane,       ──POST /analyze──▶  analysis pipeline
-  xterm terminal            ◀── issues JSON ──
-                            ──POST /run-code─▶ subprocess executor (deployed)
-                            ──WS /ws/run-code─▶ subprocess executor (local,
-                                                 streamed, input() works)
-```
 
-On Vercel the same FastAPI app is mounted under `/api` by
-`api/index.py` and the frontend calls it same-origin; locally uvicorn
-serves it on port 8000 and the frontend talks to that instead.
+### What works without Gemini?
 
-Analysis is deterministic first, AI second:
+| Example | Local finding | Suggested action |
+| --- | --- | --- |
+| `if ready` followed by an indented block | Missing colon | Preview the colon insertion. |
+| `print(left, right)` with neither name defined | Two undefined names on one line | Check each spelling or define the values. |
+| `print(1 / (-0.0))` | Division by zero | Decide how the program should handle zero. |
+| `def add(x, items=[]):` with a body that appends to `items` | A default list persists across calls | Create a fresh list inside the function. |
 
-1. **Syntax gate** — if `ast.parse` fails, a structural scanner looks for
-   additional problems such as missing colons or unclosed brackets.
-   Syntax errors return immediately, before linting or AI review.
-2. **Heuristics** — line/AST checks for common beginner mistakes: division
-   by zero, `while True` with no exit, mutable default arguments, shadowing
-   built-ins, unused variables, `x = items.append(...)`, unsafe division,
-   float list indices, and similar.
-3. **Pylint** — run as a subprocess, filtered to a small set of error ids
-   (syntax, import, undefined/used-before-assignment). Everything else
-   pylint reports is dropped on purpose; beginners do not need style nits.
-   If Pylint fails or returns an unreadable report, Python's symbol table
-   and AST still catch undefined names. This fallback skips ambiguous cases
-   such as wildcard imports and dynamic namespace updates. It can miss a
-   reference if an unrelated scope binds the same name.
-4. **Gemini (optional)** — without `GEMINI_API_KEY`, analysis uses local
-   checks only. The Gemini generation request has a five-second timeout.
-   SDK errors and invalid responses leave the local findings intact.
-   The in-memory cache holds up to 128 validated reviews for five minutes.
+- **Syntax errors** return before Pylint or Gemini runs. The structural scanner can add hints for broken code.
+- **Pylint** contributes syntax, import, use-before-assignment and undefined-name diagnostics. If the report is unavailable or malformed, the fallback checks undefined names. It skips ambiguous cases such as wildcard imports and dynamic namespace updates.
+- **Gemini** has a five-second generation timeout. Invalid responses and provider failures leave local findings available. Each process caches up to 128 validated reviews for five minutes.
+- **Patches** are optional. For parseable input, ACQR checks that the edited code still parses. For broken input, it attempts local repairs. Passing a syntax check does not establish that the program behaves as intended.
 
-Every suggested fix is re-parsed with `ast` before it is offered, so a fix
-that would break previously-valid code is discarded instead of shown.
+## Quickstart
 
-The UI lists every issue, sorted by severity then line, with a severity
-tally and line chips that highlight and reveal the problem line in the
-editor. Selecting an issue shows its tutor card and a diff preview of the
-suggested fix; applying a fix is a normal editor edit, so Ctrl+Z undoes it,
-and applying is blocked if the code changed since the review. Three broken
-example chips (missing colon, mutable default, `append()` returning `None`)
-load snippets that trip real checks. Review also runs the code in the
-terminal once the review succeeds; the standalone **Run** button runs it
-without reviewing. Ctrl+Enter (⌘+Enter on macOS) triggers a review from
-anywhere, including inside the editor. On load the frontend pings the
-backend health route once and the status bar shows whether the tutor
-service is reachable. On small screens the workspace becomes Code / Tutor /
-Output tabs with the Run and Review actions pinned at the bottom.
+Use Python 3.12 and Node.js 22, matching [CI](.github/workflows/ci.yml).
+Start each terminal in the repository root.
 
-## API
-
-| Route | What it does |
-| --- | --- |
-| `GET /` | Health check: `{"status": "ok", ...}` |
-| `POST /analyze` | Body `{"code": "..."}` → `{"errors": [...]}`. Each issue has `line`, `type`, `error`, `short_explanation`, `explanation`, `suggestion`, `fix` (nullable), `severity`, `confidence`, `source`. Clean code returns an empty list. |
-| `POST /run-code` | Body `{"code": "..."}` → `{"stdout", "stderr", "exit_code", "timed_out", "note"}`. One-shot execution for the deployed demo: 8-second cap, no stdin, so `input()` returns a note instead of hanging. |
-| `WS /ws/run-code` | Local/Docker only. Send the code as one text message; stdout/stderr stream back, and further messages are fed to the process as stdin, so `input()` works. Ends with `[Process exited]`. |
-
-On the Vercel deployment these live under `/api` (`POST /api/analyze`,
-`POST /api/run-code`, `GET /api/`). Code payloads are capped at 20,000
-characters.
-
-## Run it locally
-
-Needs Python 3.12 and Node 22 (Vite 8 wants a recent Node).
-
-Backend:
+**Terminal 1 · FastAPI**
 
 ```bash
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 uvicorn main:app --reload --port 8000
 ```
 
-Optional: copy `backend/.env.example` to `backend/.env` and set
-`GEMINI_API_KEY` to enable the Gemini layer. Without it, analysis is
-deterministic-only.
-
-Frontend (second terminal):
+**Terminal 2 · React and Vite**
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Open http://localhost:5173. In dev the frontend talks to
-`http://localhost:8000`; a production build with no configuration calls
-same-origin `/api` (the Vercel function). Set `VITE_API_URL` (see
-`frontend/.env.example`) to point at a backend elsewhere — that also
-switches Run back to the WebSocket terminal. Vite inlines it at build
-time.
+Open [the editor](http://localhost:5173) and check [backend health](http://localhost:8000/).
+For a containerized backend, run `docker compose up --build` from the repository
+root instead of the first terminal's commands. Start the frontend separately.
 
-### Tests
+### Configuration
+
+| Variable | Where to set it | Behavior |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Backend environment or `backend/.env` | Leave unset or empty for deterministic reviews. Docker Compose reads the variable from the shell or the Compose environment. |
+| `VITE_API_URL` | Frontend build environment | Defaults to `http://localhost:8000` in development and same-origin `/api` in production. An explicit backend URL switches the terminal to WebSocket mode. |
+
+To force a local run without Gemini, start the backend with
+`GEMINI_API_KEY='' uvicorn main:app --port 8000` from the activated backend environment.
+Keep the key on the server. Never put it in a `VITE_` variable.
+
+## API
+
+Use `http://localhost:8000` locally or `https://acqr-kappa.vercel.app/api` on Vercel.
+Both HTTP POST routes accept a JSON `code` string of up to 20,000 characters.
+
+| Endpoint | Result |
+| --- | --- |
+| `GET /` | Service name and health status |
+| `POST /analyze` | An `errors` array with line, message, explanation, source, severity, confidence and optional patch |
+| `POST /run-code` | `stdout`, `stderr`, `exit_code`, `timed_out` and `note`. Eight-second limit, no interactive input |
+| `WS /ws/run-code` | Local or Docker terminal. Send code first, then input messages. Output streams back for up to 60 seconds |
+
+### Check the analysis endpoint
 
 ```bash
-cd backend
-pip install -r requirements-dev.txt
-python -m pytest tests/ -q
+curl -sS http://localhost:8000/analyze \
+  -H 'Content-Type: application/json' \
+  -d '{"code":"print(6 * 7)"}'
 ```
 
-The suite runs without a Gemini key and without network: analyzer unit
-tests, API smoke tests, executor/feedback tests, and a crash-guard pass
-over a 100-snippet corpus in `tests/fixtures/snippets_100.txt`.
-
-### Docker (backend only)
-
-```bash
-docker compose up --build
-```
-
-Publishes the API on http://localhost:8000. `GEMINI_API_KEY` is passed
-through from your shell if set. The frontend is a static build and is not
-in the image; run it with `npm run dev`, or deploy the whole repo to
-Vercel (`vercel.json` builds the frontend and routes `/api` to the
-Python function; set `GEMINI_API_KEY` in the Vercel project to enable
-the Gemini layer there).
+With Gemini disabled, the expected response is `{"errors":[]}`.
+Send the same body to `/run-code` to get `42` on standard output.
 
 ## Project structure
 
-```
-api/index.py              Vercel serverless entry: mounts backend app at /api
-vercel.json               frontend build + /api routing
-requirements.txt          serverless function deps (backend minus uvicorn)
-backend/
-  main.py                 FastAPI app, CORS, health route
-  routers/review.py       /analyze, /run-code, /ws/run-code
-  models/schemas.py       request models
-  services/
-    analyzer.py           AST → heuristics → pylint → optional Gemini merge
-    offline.py            undefined-name checks when Pylint is unavailable
-    ai_explainer.py       Gemini call + in-memory cache (optional layer)
-    executor.py           subprocess runners (HTTP one-shot + WS terminal)
-    feedback_engine.py    confidence adjustment from recorded feedback
-  tests/                  pytest suite + 100-snippet fixture corpus
-frontend/
-  src/App.jsx             editor + tutor pane layout, review/run wiring
-  src/components/         IssueCard, InteractiveTerminal (xterm, lazy-loaded)
-docs/hero.gif             README demo recording
-Dockerfile, docker-compose.yml, .github/workflows/ci.yml
+```text
+acqr/
+├── api/index.py                  Vercel entry point mounting FastAPI at /api
+├── backend/
+│   ├── main.py                   Application, health route and CORS
+│   ├── models/schemas.py         Request validation
+│   ├── routers/review.py         Analysis and execution routes
+│   ├── services/
+│   │   ├── analyzer.py           Syntax checks, heuristics, linting and merge
+│   │   ├── offline.py            Undefined names when Pylint fails
+│   │   ├── ai_explainer.py       Gemini requests, validation and cache
+│   │   ├── executor.py           HTTP and WebSocket subprocess runners
+│   │   └── feedback_engine.py    Confidence adjustment
+│   └── tests/                    Unit tests, API tests and snippet fixtures
+├── frontend/src/
+│   ├── App.jsx                   Editor, review state and execution
+│   ├── components/               Issue cards and xterm terminal
+│   └── lib/                      API routing and issue utilities
+├── docs/hero.gif                 Workspace demo
+├── .github/workflows/ci.yml      Backend tests, frontend lint and build
+├── Dockerfile                    Backend image
+├── docker-compose.yml            Local backend service
+├── requirements.txt              Vercel Python dependencies
+└── vercel.json                   Frontend build and API rewrites
 ```
 
-## Limitations, honestly
+## Tests and deployment
 
-- **The executor is not a sandbox.** Code runs in a subprocess as the
-  server/function user with no CPU, memory, filesystem, or network
-  limits beyond the clock: 60 seconds for the local WebSocket terminal,
-  8 seconds (plus code/output size caps) for the deployed HTTP runner.
-  That bounds a single request; it is not isolation. A determined
-  snippet can still read whatever the function can read, so treat the
-  public demo accordingly.
-- **CORS is wide open** (`allow_origins=["*"]`) and there is **no auth**
-  or rate limiting. That matches a demo with no accounts or cookies,
-  nothing more.
-- **Serverless execution is one-shot.** The deployed demo runs code over
-  HTTP, so there is no interactive stdin: `input()` gets EOF and a note
-  pointing at the local setup. The Gemini cache and feedback store are
-  per-instance memory on Vercel and reset on cold starts.
-- **Heuristics can be wrong.** They are regex/AST pattern checks, e.g.
-  any division by a variable is flagged as "unsafe division" even when
-  you already checked it elsewhere. Treat them as hints.
-- **Pylint coverage is deliberately narrow** (four message ids), so whole
-  classes of lint problems are never reported.
-- **Feedback-based confidence adjustment is dormant.** `feedback_engine`
-  can adjust issue confidence from a `feedback_store.json`, but no UI
-  collects feedback right now, so in practice confidence is unadjusted.
-- **`google-generativeai` is deprecated upstream** in favour of
-  `google-genai`. The Gemini layer still uses the old SDK; migrating it
-  is future work, and it only matters when a key is configured.
+From the repository root after setup, run the same checks as CI.
+
+```bash
+(cd backend && .venv/bin/python -m pytest tests/ -q)
+(cd frontend && npm run lint && npm run build)
+```
+
+The backend suite clears the Gemini key and simulates provider failures.
+It covers the API, execution, fallback behavior and a 100-snippet fixture corpus.
+See [degraded analysis tests](backend/tests/test_degraded_analysis.py) and
+[offline name checks](backend/tests/test_offline.py).
+
+Vercel builds the frontend into `frontend/dist` and routes `/api/*` to
+[the Python function](api/index.py). Keep root Python dependencies aligned
+with [backend requirements](backend/requirements.txt). The deployed terminal
+uses HTTP, so programs that call `input()` need the local WebSocket setup.
+
+## Limits and safe use
+
+- The executor runs subprocesses with the service account's permissions. Time and output limits provide no filesystem or network isolation. Isolate execution, restrict access and add rate limits before accepting untrusted code.
+- The demo allows cross-origin requests and has no authentication. Serverless instances do not share review caches or feedback state.
+- Heuristics may miss guards or flag valid code. The fallback may overlook a name bound in an unrelated scope. Confidence adjustments require recorded feedback, which the UI currently does not collect.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
